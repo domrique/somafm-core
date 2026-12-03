@@ -231,6 +231,30 @@
     .s-btn:active{ background-color:rgba(255,255,255,0.3); transform:translateY(1px); }
     .s-btn-icon{ font-size:14px; line-height:1; opacity:0.9; }
 
+    /* RND is the discovery control: accented, with a live indicator dot */
+    .s-btn-rnd{
+      position:relative;
+      color:#c7f7a3;
+      border-color:rgba(135,215,95,0.55);
+      background:linear-gradient(180deg, rgba(135,215,95,0.16), rgba(135,215,95,0.05));
+      box-shadow:inset 0 0 0 1px rgba(135,215,95,0.10);
+    }
+    .s-btn-rnd::after{
+      content:""; position:absolute; top:5px; right:5px;
+      width:4px; height:4px; border-radius:50%;
+      background:#87d75f; box-shadow:0 0 6px #87d75f;
+      opacity:0.55;
+    }
+    .s-btn-rnd:hover{ background:rgba(135,215,95,0.22); border-color:rgba(135,215,95,0.8); }
+    .s-btn-rnd:focus-visible{ outline-color:#87d75f; }
+    .s-btn-rnd.is-idle{ animation:rnd-invite 2.6s ease-in-out infinite; }
+    .s-btn-rnd.is-idle::after{ animation:rnd-dot 2.6s ease-in-out infinite; }
+    @keyframes rnd-invite{
+      0%,100%{ border-color:rgba(135,215,95,0.45); box-shadow:inset 0 0 0 1px rgba(135,215,95,0.08); }
+      50%{ border-color:rgba(135,215,95,0.95); box-shadow:inset 0 0 0 1px rgba(135,215,95,0.25), 0 0 14px rgba(135,215,95,0.25); }
+    }
+    @keyframes rnd-dot{ 0%,100%{ opacity:0.35; } 50%{ opacity:1; } }
+
     #vol-popup {
       position:absolute; bottom:calc(55px + env(safe-area-inset-bottom));
       left:50%; transform:translateX(-50%);
@@ -722,7 +746,9 @@
 
     function controlButton(cmd, icon, label, extraAttr=""){
       const iconHtml = icon ? `<span class="s-btn-icon">${icon}</span>` : "";
-      return `<button type="button" class="s-btn" onclick="${cmd}" ${extraAttr}>${iconHtml}<span>${label}</span></button>`;
+      const cls = cmd.includes("random") ? "s-btn s-btn-rnd" : "s-btn";
+      const title = cmd.includes("random") ? ` title="Random station — discovery mode"` : "";
+      return `<button type="button" class="${cls}" onclick="${cmd}"${title} ${extraAttr}>${iconHtml}<span>${label}</span></button>`;
     }
 
     function getTvFocusables(){
@@ -1007,7 +1033,7 @@
         btns += controlButton("uiExec('random')", "", "RND", `aria-label="Random station"`);
         btns += controlButton("uiExec('help')", "", "HELP", `aria-label="Help"`);
         infoLabel.innerText = "STATUS";
-        infoTrack.innerText = lastStation ? `Last signal: ${lastStation.name}. Type last.` : "System Ready. Select frequency.";
+        infoTrack.innerText = lastStation ? `Last signal: ${lastStation.name}. Type last, or RND for something new.` : "System Ready. Select frequency, or hit RND.";
         infoTrack.dataset.track = "";
         // Clear visualization on stop
         const canvas = document.getElementById("vis-canvas");
@@ -1017,6 +1043,8 @@
         }
       }
       controlsRow.innerHTML = btns;
+      const rndBtn = controlsRow.querySelector(".s-btn-rnd");
+      if(rndBtn) rndBtn.classList.toggle("is-idle", !hasActivePlayback());
       updateTelemetry();
     }
 
@@ -1217,7 +1245,7 @@
       print(`<span class="c-path">man somafmcore</span>`, "c-path");
       print(`<span class="c-cmd">[number]</span> play station by index`);
       print(`${cmdLink("space")} / ${cmdLink("pause")} play / pause`);
-      print(`${cmdLink("random")} / ${cmdLink("rnd")} play random station`);
+      print(`${cmdLink("random")} / ${cmdLink("rnd")} play a random station — discovery mode`);
       print(`${cmdLink("last")} / ${cmdLink("resume")} resume last station`);
       print(`${cmdLink("mute")} / ${cmdLink("unmute")} toggle audio mute`);
       print(`${cmdLink("vol")} / ${cmdLink("volume")} show volume gate`);
