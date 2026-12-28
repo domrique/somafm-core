@@ -586,8 +586,10 @@
     let triedStreamUrls = [];
     let streamState = "OFFLINE";
     let userPausedPlayback = false;
-    let suppressPauseRecovery = false;
-    let reconnectInFlight = false;
+    // A new object for every play() call, including retries and manual resume.
+    let playAttempt = null;
+    const STALL_MS = 4000;
+    const CONNECT_MS = 8000;
     let reconnectTimer = null;
     let reconnectAttempts = 0;
     let lastReconnectMessageAt = 0;
@@ -607,7 +609,7 @@
     // --- AUDIO VISUALIZER STATE ---
     let audioCtx, analyser, sourceNode;
     let visDataArray;
-    let isVisRunning = false;
+    let visualizerFrame = null;
     const VIS_COLS = 16; 
 
     // --- DOM ---
@@ -852,25 +854,6 @@
       return `${url}${sep}_=${Date.now()}`;
     }
 
-    function getReconnectUrl(){
-      if(!currentStreamUrl) return "";
-      if(currentStation && currentStation.source === "external"){
-        if(reconnectAttempts > 0){
-          const next = nextStreamUrl(currentStation);
-          if(next){
-            print(`Switching to backup feed: ${escapeHtml(next)}`, "c-dim");
-            triedStreamUrls.push(currentStreamUrl);
-            currentStreamUrl = next;
-            currentStreamInfo = parseStreamInfo(next);
-            updateTelemetry();
-          }
-        }
-        return currentStreamUrl;
-      }
-      if(currentStreamUrl.includes(".m3u8")) return currentStreamUrl;
-      return cacheBustUrl(currentStreamUrl);
-    }
-
     function getSomaUrlLadder(st){
       if(!st || !st.id || st.source === "external") return [];
       const id = st.id;
@@ -932,8 +915,14 @@
       if(!debugMode) return;
       enterPromptState();
       const err = audioPlayer.error ? ` err=${audioPlayer.error.code}` : "";
+      const position = audioPlayer.currentTime;
+      const ranges = audioPlayer.buffered;
+      let ahead = 0;
+      for(let i = 0; i < ranges.length; i++){
+        if(ranges.start(i) <= position && position <= ranges.end(i)) ahead = ranges.end(i) - position;
+      }
       print(
-        `audio: ${escapeHtml(eventName)} paused=${audioPlayer.paused} ready=${audioPlayer.readyState} net=${audioPlayer.networkState} state=${escapeHtml(streamState)}${err}`,
+        `audio: ${escapeHtml(eventName)} t=${position.toFixed(1)}s buffer=${ahead.toFixed(1)}s paused=${audioPlayer.paused} ready=${audioPlayer.readyState} net=${audioPlayer.networkState} state=${escapeHtml(streamState)}${err}`,
         "c-dim"
       );
     }
@@ -959,9 +948,13 @@
       }
     }
 
+    function stopVisualizer(){
+      if(visualizerFrame !== null) cancelAnimationFrame(visualizerFrame);
+      visualizerFrame = null;
+    }
+
     function drawVisualizer() {
-      if (!isVisRunning) return;
-      requestAnimationFrame(drawVisualizer);
+      visualizerFrame = requestAnimationFrame(drawVisualizer);
       
       const canvas = document.getElementById("vis-canvas");
       if(!canvas) return;
@@ -1004,8 +997,8 @@
       let btns = "";
       
       if (hasActivePlayback()) {
-        const playLabel = audioPlayer.paused ? "PLAY" : "PAUSE";
-        const playIcon = audioPlayer.paused ? ">" : "II";
+        const playLabel = userPausedPlayback ? "PLAY" : "PAUSE";
+        const playIcon = userPausedPlayback ? ">" : "II";
         btns += controlButton("toggleVolume(event)", "", "VOL", `aria-label="Volume"`);
         btns += controlButton("uiExec('random')", "", "RND", `aria-label="Random station"`);
         btns += controlButton("uiExec('space')", playIcon, playLabel, `aria-label="${playLabel}"`);
@@ -1013,7 +1006,7 @@
         btns += controlButton("uiExec('cls')", "", "CLEAN", `aria-label="Clean screen"`);
         
         infoLabel.innerText = currentStation ? currentStation.name.toUpperCase() : "NOW PLAYING";
-        if(appState === STATELIST && audioPlayer.paused){
+        if(appState === STATELIST && userPausedPlayback){
           infoTrack.innerText = lastNowPlayingText || "Paused. Select another frequency.";
         } else if(appState === STATELIST){
           infoTrack.innerText = lastNowPlayingText || "Playing in background.";
@@ -1212,20 +1205,16 @@
       if (cmd === "space" || cmd === "pause") {
         if(!hasActivePlayback()) return;
         enterPromptState();
-        if(audioPlayer.paused) {
+        if(userPausedPlayback) {
           userPausedPlayback = false;
-          setStreamState("CONNECTING");
-          audioPlayer.play().then(() => startRadioKeepAlive()).catch(() => {});
           if(audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
-          isVisRunning = true;
-          drawVisualizer();
-          setStreamState("ONLINE");
-          print("Signal resumed.", "c-dim");
+          if(audioPlayer.error || audioPlayer.ended || audioPlayer.readyState < 3) openStream();
+          else requestPlayback();
         } else {
           userPausedPlayback = true;
+          cancelPlaybackAttempt();
           stopRadioKeepAlive();
           audioPlayer.pause();
-          isVisRunning = false;
           setStreamState("PAUSED");
           print("Signal paused.", "c-dim");
         }
@@ -1471,12 +1460,9 @@
       userPausedPlayback = false;
       reconnectAttempts = 0;
       lastReconnectMessageAt = 0;
-      clearReconnectTimer();
-      setStreamState("CONNECTING");
       setLastStationId(st.id);
       updatePathDisplay();
       refreshStationHighlight();
-      updateStatus();
 
       print(`Initializing uplink to <span class="c-vis">${escapeHtml(st.name)}</span>...`, "c-dim");
       if(st.description){
@@ -1485,7 +1471,6 @@
       }
 
       let url = st.streamUrl;
-      if(hls) { hls.destroy(); hls=null; }
       
       if(url.endsWith(".pls") || url.endsWith(".m3u")) {
          url = IS_ANDROID_APP
@@ -1494,88 +1479,70 @@
       }
       currentStreamUrl = url;
       triedStreamUrls = [currentStreamUrl];
-      currentStreamInfo = parseStreamInfo(url);
-      updateTelemetry();
+      openStream();
+    }
 
-      if(url.includes(".m3u8") && Hls.isSupported()){
+    function openStream(){
+      cancelPlaybackAttempt();
+      if(hls) { hls.destroy(); hls = null; }
+      const url = currentStreamUrl;
+      currentStreamInfo = parseStreamInfo(url);
+      if(url.includes(".m3u8") && window.Hls?.isSupported()){
         hls = new Hls();
         hls.loadSource(url);
         hls.attachMedia(audioPlayer);
       } else {
-        audioPlayer.src = url;
+        const bustCache = reconnectAttempts > 0 && currentStation.source === "somafm" && !url.includes(".m3u8");
+        audioPlayer.src = bustCache ? cacheBustUrl(url) : url;
       }
       audioPlayer.volume = volume;
-      
-      audioPlayer.play().then(()=>{
-         print(`Connection established.`, "c-dim");
-         playbackStartedAt = Date.now();
-         setStreamState("ONLINE");
-         startRadioKeepAlive();
-         
-         // Start visualizer
-         isVisRunning = true;
-         drawVisualizer();
-         
-         if(supportsNowPlaying(st)) startPolling(st.id);
-         else {
-           stopMetadata();
-           lastNowPlayingText = "";
-           startIcyMetadata(st, currentStreamUrl);
-         }
-         updateStatus();
-      }).catch(e=>{
-         print(`Connection failed: ${e.message}`, "c-err");
-         const next = nextStreamUrl(st);
-         if(!next) {
-            reconnectAttempts += 1;
-            scheduleReconnect(`connection failed`, 1200);
-            updateStatus();
-            return;
-         }
-         print(`Retrying with alternate freq: ${next}`, "c-dim");
-         triedStreamUrls.push(currentStreamUrl);
-         currentStreamUrl = next;
-         audioPlayer.src = next;
-         currentStreamInfo = parseStreamInfo(next);
-         setStreamState("CONNECTING");
-         audioPlayer.play().then(() => {
-            playbackStartedAt = Date.now();
-            setStreamState("ONLINE");
-            startRadioKeepAlive();
-            isVisRunning = true;
-            drawVisualizer();
-            if(supportsNowPlaying(st)) startPolling(st.id);
-            else {
-              stopMetadata();
-              lastNowPlayingText = "";
-              startIcyMetadata(st, currentStreamUrl);
-            }
-            updateStatus();
-         }).catch(err => {
-            stopPlayback();
-            print(`Backup failed: ${err.message}`, "c-err");
-            updateStatus();
-         });
+      audioPlayer.muted = isMuted;
+      requestPlayback();
+    }
+
+    function requestPlayback(){
+      const attempt = { started: false, position: audioPlayer.currentTime, progressAt: performance.now() };
+      playAttempt = attempt;
+      setStreamState("CONNECTING");
+      audioPlayer.play().catch(err => {
+        // Switching stations or retrying aborts the old play() asynchronously.
+        if(playAttempt !== attempt) return;
+        if(err.name === "NotAllowedError"){
+          userPausedPlayback = true;
+          cancelPlaybackAttempt();
+          stopRadioKeepAlive();
+          setStreamState("PAUSED");
+          print("Playback blocked. Tap PLAY to resume.", "c-dim");
+          updateStatus();
+          return;
+        }
+        logAudioDebug(`play failed: ${err.message}`);
+        retryStream("connection failed", { alternate: true });
       });
+      updateStatus();
+    }
+
+    function cancelPlaybackAttempt(){
+      playAttempt = null;
+      clearPauseRecoveryTimer();
+      clearReconnectTimer();
+      stopVisualizer();
+      stopMetadata();
     }
 
     function stopPlayback(opts={}){
       stopRadioKeepAlive();
-      clearPauseRecoveryTimer();
-      clearReconnectTimer();
-      isVisRunning = false;
+      cancelPlaybackAttempt();
       playbackActive = false;
       userPausedPlayback = false;
       playbackStartedAt = null;
       currentStreamInfo = "";
       currentStreamUrl = "";
       streamState = "OFFLINE";
-      suppressPauseRecovery = true;
       audioPlayer.pause();
-      suppressPauseRecovery = false;
-      audioPlayer.src = "";
       if(hls) { hls.destroy(); hls=null; }
-      stopMetadata();
+      audioPlayer.removeAttribute("src");
+      audioPlayer.load();
       
       lastTrackPrinted = "";
       lastNowPlayingText = "";
@@ -1586,11 +1553,6 @@
         updatePathDisplay();
       }
       updateTelemetry();
-    }
-
-    function recoverUnexpectedPause(reason){
-      if(!hasActivePlayback() || userPausedPlayback) return;
-      reconnectCurrentStream(reason);
     }
 
     function clearPauseRecoveryTimer(){
@@ -1608,13 +1570,11 @@
     }
 
     function scheduleUnexpectedPauseRecovery(reason){
-      if(!hasActivePlayback() || userPausedPlayback || suppressPauseRecovery) return;
+      if(!playAttempt || userPausedPlayback) return;
       clearPauseRecoveryTimer();
       pauseRecoveryTimer = setTimeout(() => {
         pauseRecoveryTimer = null;
-        if(!hasActivePlayback() || userPausedPlayback || suppressPauseRecovery) return;
-        if(!audioPlayer.paused) return;
-        recoverUnexpectedPause(reason);
+        if(audioPlayer.paused) retryStream(reason, { immediate: true });
       }, 1600);
     }
 
@@ -1625,120 +1585,49 @@
       print(`Signal retry: ${reason}. Reopening stream...`, "c-dim");
     }
 
-    function scheduleReconnect(reason, delay){
-      if(!hasActivePlayback() || userPausedPlayback) return;
-      if(reconnectTimer || reconnectInFlight) return;
-      const wait = typeof delay === "number"
-        ? delay
-        : Math.min(10000, 1200 + reconnectAttempts * 1800);
+    function retryStream(reason, { immediate = false, alternate = false } = {}){
+      if(!playAttempt || !hasActivePlayback() || userPausedPlayback) return;
+      cancelPlaybackAttempt();
+      const next = alternate ? nextStreamUrl(currentStation) : "";
+      const wait = immediate || next ? 0 : Math.min(10000, 800 + reconnectAttempts * 1800);
+      reconnectAttempts++;
       setStreamState("BUFFERING");
+      logAudioDebug(`retry: ${reason}`);
       printReconnectNotice(reason);
       reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
-        reconnectCurrentStream(reason);
+        if(!hasActivePlayback() || userPausedPlayback) return;
+        if(next){
+          print(`Switching to backup feed: ${escapeHtml(next)}`, "c-dim");
+          currentStreamUrl = next;
+          triedStreamUrls.push(next);
+        } else if(alternate && triedStreamUrls.length > 1){
+          // After all backups fail, retry the primary with backoff.
+          currentStreamUrl = triedStreamUrls[0];
+          triedStreamUrls = [currentStreamUrl];
+        }
+        openStream();
       }, wait);
     }
 
-    function reconnectCurrentStream(reason){
-      if(!hasActivePlayback() || !currentStreamUrl || reconnectInFlight || userPausedPlayback) return;
-      clearPauseRecoveryTimer();
-      clearReconnectTimer();
-      reconnectInFlight = true;
-      setStreamState("CONNECTING");
-      logAudioDebug(`reconnect:${reason}`);
-
-      const reconnectUrl = getReconnectUrl();
-      suppressPauseRecovery = true;
-      audioPlayer.pause();
-
-      if(hls) { hls.destroy(); hls = null; }
-      if(currentStreamUrl.includes(".m3u8") && Hls.isSupported()){
-        hls = new Hls();
-        hls.loadSource(reconnectUrl);
-        hls.attachMedia(audioPlayer);
-      } else {
-        audioPlayer.removeAttribute("src");
-        audioPlayer.src = reconnectUrl;
-      }
-
-      audioPlayer.volume = volume;
-      audioPlayer.muted = isMuted;
-      audioPlayer.load();
-      suppressPauseRecovery = false;
-
-      audioPlayer.play().then(()=>{
-        reconnectInFlight = false;
-        reconnectAttempts = 0;
-        if(!playbackStartedAt) playbackStartedAt = Date.now();
-        isVisRunning = true;
-        drawVisualizer();
-        setStreamState("ONLINE");
-        startRadioKeepAlive();
-      }).catch(() => {
-        reconnectInFlight = false;
-        if(!hasActivePlayback()) return;
-        if(!audioPlayer.paused){
-          reconnectAttempts = 0;
-          setStreamState("ONLINE");
-          updateStatus();
-          return;
-        }
-        reconnectAttempts += 1;
-        setStreamState("BUFFERING");
-        isVisRunning = false;
-        scheduleReconnect(reason);
-        updateStatus();
-      });
+    function notePlaybackProgress(){
+      const attempt = playAttempt;
+      if(!attempt?.started || audioPlayer.currentTime === attempt.position) return;
+      attempt.position = audioPlayer.currentTime;
+      attempt.progressAt = performance.now();
+      if(streamState === "BUFFERING" && audioPlayer.readyState >= 3) setStreamState("ONLINE");
     }
 
-    function recoverStreamError(){
-      if(!hasActivePlayback()) return;
-      clearPauseRecoveryTimer();
-      const code = audioPlayer.error ? audioPlayer.error.code : 0;
-
-      if(reconnectInFlight) {
-        scheduleReconnect(`media error ${code || ""}`.trim());
-        return;
-      }
-
-      const next = (code === 3 || code === 4) ? nextStreamUrl(currentStation) : "";
-      if(!next) {
-        reconnectAttempts += 1;
-        scheduleReconnect(`media error ${code || ""}`.trim(), 800);
-        return;
-      }
-
-      reconnectInFlight = true;
-      setStreamState("CONNECTING");
-      logAudioDebug(`fallback:${next}`);
-      print(`Signal decode error. Trying alternate freq: ${next}`, "c-dim");
-
-      triedStreamUrls.push(currentStreamUrl);
-      currentStreamUrl = next;
-      currentStreamInfo = parseStreamInfo(next);
-      suppressPauseRecovery = true;
-      audioPlayer.pause();
-      if(hls) { hls.destroy(); hls = null; }
-      audioPlayer.src = cacheBustUrl(next);
-      audioPlayer.volume = volume;
-      audioPlayer.muted = isMuted;
-      audioPlayer.load();
-      suppressPauseRecovery = false;
-      updateTelemetry();
-
-      audioPlayer.play().then(()=>{
-        reconnectInFlight = false;
-        if(!playbackStartedAt) playbackStartedAt = Date.now();
-        isVisRunning = true;
-        drawVisualizer();
-        setStreamState("ONLINE");
-        startRadioKeepAlive();
-        updateStatus();
-      }).catch(() => {
-        reconnectInFlight = false;
-        setStreamState("PAUSED");
-        print("MP3 backup hold. Tap PLAY to resume.", "c-dim");
-        updateStatus();
+    function checkPlaybackProgress(){
+      const attempt = playAttempt;
+      if(!attempt || userPausedPlayback || audioPlayer.paused) return;
+      // Background tabs can throttle timeupdate, and stalled downloads can still play from the buffer.
+      notePlaybackProgress();
+      // HLS needs time to fetch the playlist and several segments.
+      const timeout = (attempt.started ? STALL_MS : CONNECT_MS) * (currentStreamInfo === "HLS" ? 2 : 1);
+      if(performance.now() - attempt.progressAt < timeout) return;
+      retryStream(attempt.started ? "playback stalled" : "connection timeout", {
+        immediate: true, alternate: !attempt.started
       });
     }
 
@@ -1836,6 +1725,9 @@
         if(debugMode && e.name !== "AbortError") {
           print(`icy: ${escapeHtml(e.message)}`, "c-dim");
         }
+      } finally {
+        // A server without readable ICY headers may still send audio indefinitely.
+        if(icyMetadataController === controller) stopIcyMetadata();
       }
     }
 
@@ -1899,7 +1791,10 @@
       printLastStationHint();
       updateVolumeUi();
       updateTelemetry();
-      setInterval(updateTelemetry, 1000);
+      setInterval(() => {
+        checkPlaybackProgress();
+        updateTelemetry();
+      }, 1000);
       requestAnimationFrame(() => {
         scrollToTop();
         autoScrollOutput = true;
@@ -1925,37 +1820,49 @@
       }
     });
 
+    audioPlayer.addEventListener("timeupdate", notePlaybackProgress);
     audioPlayer.addEventListener("waiting", () => {
       logAudioDebug("waiting");
-      if(hasActivePlayback() && !audioPlayer.paused) setStreamState("BUFFERING");
+      if(playAttempt?.started && !audioPlayer.paused) setStreamState("BUFFERING");
     });
     audioPlayer.addEventListener("stalled", () => {
       logAudioDebug("stalled");
-      if(hasActivePlayback() && !audioPlayer.paused) setStreamState("BUFFERING");
+      if(playAttempt?.started && !audioPlayer.paused && audioPlayer.readyState < 3) setStreamState("BUFFERING");
     });
     audioPlayer.addEventListener("playing", () => {
       logAudioDebug("playing");
+      if(!playAttempt || audioPlayer.paused || userPausedPlayback) return;
       clearPauseRecoveryTimer();
-      clearReconnectTimer();
-      reconnectInFlight = false;
+      setStreamState("ONLINE");
+      if(playAttempt.started) return;
+      playAttempt.started = true;
+      playAttempt.position = audioPlayer.currentTime;
+      playAttempt.progressAt = performance.now();
       reconnectAttempts = 0;
-      if(hasActivePlayback()) setStreamState("ONLINE");
-      if(hasActivePlayback() && !userPausedPlayback) startRadioKeepAlive();
+      if(!playbackStartedAt){
+        playbackStartedAt = Date.now();
+        print("Connection established.", "c-dim");
+      }
+      startRadioKeepAlive();
+      drawVisualizer();
+      if(supportsNowPlaying(currentStation)) startPolling(currentStation.id);
+      else startIcyMetadata(currentStation, currentStreamUrl);
+      updateStatus();
     });
     audioPlayer.addEventListener("pause", () => {
       logAudioDebug("pause");
-      if(suppressPauseRecovery) return;
-      if(!hasActivePlayback()) return;
+      if(!hasActivePlayback() || !audioPlayer.paused) return;
       if(userPausedPlayback) setStreamState("PAUSED");
       else scheduleUnexpectedPauseRecovery("unexpected pause");
     });
     audioPlayer.addEventListener("error", () => {
       logAudioDebug("error");
-      if(hasActivePlayback()) recoverStreamError();
+      const code = audioPlayer.error?.code;
+      if(code) retryStream(`media error ${code}`, { alternate: true });
     });
     audioPlayer.addEventListener("ended", () => {
       logAudioDebug("ended");
-      recoverUnexpectedPause("stream ended");
+      if(audioPlayer.ended) retryStream("stream ended", { immediate: true });
     });
 
     document.addEventListener("keydown", (e) => {
