@@ -25,7 +25,7 @@ function setup() {
   const document = new EventTarget();
   document.getElementById = id => id === "audio-player" ? audio : new EventTarget();
   const context = vm.createContext({
-    window: {}, navigator: {}, document, performance: { now: () => now },
+    window: { location: { search: "" } }, URLSearchParams, navigator: {}, document, performance: { now: () => now },
     setTimeout(fn, delay) { timers.set(fn, now + delay); return fn; },
     clearTimeout(fn) { timers.delete(fn); },
   });
@@ -59,6 +59,7 @@ test("keep playing buffered data, reconnect once when the playback clock stops",
   audio.currentTime = 5;
   tick(5000);
   assert.equal(requests.length, 1);
+  audio.readyState = 2;
   emit("waiting");
   tick(3000);
   emit("stalled");
@@ -69,6 +70,66 @@ test("keep playing buffered data, reconnect once when the playback clock stops",
   audio.currentTime = 1;
   tick(1000);
   assert.equal(run("streamState"), "ONLINE");
+});
+
+test("a suspended audio output never discards the connected station or buffer", async () => {
+  const { audio, requests, run, tick, emit } = setup();
+  await run("playStation(0)");
+  emit("playing");
+  run('audioCtx.state = "suspended"');
+  tick(5000);
+  tick(8000);
+  assert.equal(run("visibleStreamState()"), "AUDIO HOLD");
+  assert.equal(requests.length, 1);
+  run('audioCtx.resume = async () => { audioCtx.state = "running"; }; wakeActiveOutput()');
+  assert.equal(run("audioCtx.state"), "running");
+  audio.currentTime = 1;
+  tick(1000);
+  assert.equal(run("visibleStreamState()"), "ONLINE");
+});
+
+test("a frozen clock with playable data gets a soft resume before a new connection", async () => {
+  const { requests, run, tick, emit } = setup();
+  await run("playStation(0)");
+  emit("playing");
+  const original = run("playAttempt");
+  tick(4000);
+  assert.equal(requests.length, 2);
+  assert.equal(run("playAttempt"), original);
+  emit("playing");
+  tick(4000);
+  assert.notEqual(run("playAttempt"), original);
+});
+
+test("incoming data during a short buffer underrun prevents a needless restart", async () => {
+  const { audio, requests, run, tick, emit } = setup();
+  await run("playStation(0)");
+  emit("playing");
+  audio.readyState = 2;
+  emit("waiting");
+  for (let i = 0; i < 7; i++) {
+    emit("progress");
+    tick(1000);
+  }
+  audio.readyState = 4;
+  audio.currentTime = 1;
+  emit("playing");
+  tick(1000);
+  assert.equal(requests.length, 1);
+  assert.equal(run("streamState"), "ONLINE");
+});
+
+test("a trickle of bytes cannot keep an empty player waiting indefinitely", async () => {
+  const { audio, requests, run, tick, emit } = setup();
+  await run("playStation(0)");
+  emit("playing");
+  audio.readyState = 2;
+  emit("waiting");
+  for (let i = 0; i < 12; i++) {
+    emit("progress");
+    tick(1000);
+  }
+  assert.equal(requests.length, 2);
 });
 
 test("a pending connection times out and tries the backup; old rejections are harmless", async () => {

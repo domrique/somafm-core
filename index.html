@@ -586,7 +586,7 @@
     let triedStreamUrls = [];
     let streamState = "OFFLINE";
     let userPausedPlayback = false;
-    // A new object for every play() call, including retries and manual resume.
+    // New identity for each stream opening or manual resume.
     let playAttempt = null;
     const STALL_MS = 4000;
     const CONNECT_MS = 8000;
@@ -594,11 +594,15 @@
     let reconnectAttempts = 0;
     let lastReconnectMessageAt = 0;
     let debugMode = false;
+    const audioDiagnostics = new URLSearchParams(window.location.search).get("diag") === "1";
+    const audioHistory = [];
     let hls = null;
     let nowPlayingTimer = null;
     let nowPlayingPollToken = 0;
     let icyMetadataController = null;
+    let icyMetadataTimer = null;
     let icyMetadataToken = 0;
+    const sampleIcyTitles = window.matchMedia?.("(pointer: coarse)").matches || navigator.connection?.saveData;
     let lastNowPlayingText = "";
     let lastTrackPrinted = "";
     let pauseRecoveryTimer = null;
@@ -891,10 +895,33 @@
       return `${m.toString().padStart(2,"0")}:${s.toString().padStart(2,"0")}`;
     }
 
+    function bufferedSeconds(){
+      const position = audioPlayer.currentTime;
+      const ranges = audioPlayer.buffered;
+      for(let i = 0; i < ranges.length; i++){
+        if(ranges.start(i) <= position && position <= ranges.end(i)) return ranges.end(i) - position;
+      }
+      return 0;
+    }
+
+    function outputSuspended(){
+      return audioCtx?.state === "suspended" || audioCtx?.state === "interrupted";
+    }
+
+    function visibleStreamState(){
+      if(!hasActivePlayback()) return "OFFLINE";
+      if(playAttempt && (outputSuspended() || (playAttempt.started && audioPlayer.paused))) return "AUDIO HOLD";
+      return streamState;
+    }
+
     function updateTelemetry(){
+      const stateText = visibleStreamState();
+      if(audioDiagnostics){
+        telemetryText.innerText = `${stateText} | T${audioPlayer.currentTime.toFixed(1)} B${bufferedSeconds().toFixed(1)} | TAP TO COPY`;
+        return;
+      }
       const volumeText = isMuted ? "MUTE" : `VOL ${Math.round(volume * 100)}`;
       const streamText = hasActivePlayback() ? currentStreamInfo || "STREAM" : "NO STREAM";
-      const stateText = hasActivePlayback() ? streamState : "OFFLINE";
       const upText = hasActivePlayback() ? `UP ${formatUptime()}` : "UP --:--";
       telemetryText.innerText = `${streamText} | ${stateText} | ${upText} | ${volumeText}`;
     }
@@ -911,27 +938,45 @@
       updateStatus();
     }
 
+    function recordAudioSample(eventName){
+      if(!audioDiagnostics || !hasActivePlayback()) return;
+      const level = visDataArray ? Math.max(...visDataArray) : 0;
+      audioHistory.push([
+        (performance.now()/1000).toFixed(1), eventName, visibleStreamState(),
+        audioPlayer.currentTime.toFixed(2), bufferedSeconds().toFixed(2),
+        audioPlayer.readyState, audioPlayer.networkState, audioCtx?.state,
+        audioCtx?.currentTime.toFixed(2), level
+      ].join(" "));
+      if(audioHistory.length > 40) audioHistory.shift();
+    }
+
     function logAudioDebug(eventName){
+      recordAudioSample(eventName);
       if(!debugMode) return;
-      enterPromptState();
       const err = audioPlayer.error ? ` err=${audioPlayer.error.code}` : "";
-      const position = audioPlayer.currentTime;
-      const ranges = audioPlayer.buffered;
-      let ahead = 0;
-      for(let i = 0; i < ranges.length; i++){
-        if(ranges.start(i) <= position && position <= ranges.end(i)) ahead = ranges.end(i) - position;
-      }
       print(
-        `audio: ${escapeHtml(eventName)} t=${position.toFixed(1)}s buffer=${ahead.toFixed(1)}s paused=${audioPlayer.paused} ready=${audioPlayer.readyState} net=${audioPlayer.networkState} state=${escapeHtml(streamState)}${err}`,
+        `audio: ${escapeHtml(eventName)} t=${audioPlayer.currentTime.toFixed(1)}s buffer=${bufferedSeconds().toFixed(1)}s paused=${audioPlayer.paused} ready=${audioPlayer.readyState} net=${audioPlayer.networkState} state=${visibleStreamState()} ctx=${audioCtx?.state}${err}`,
         "c-dim"
       );
     }
 
     // --- VISUALIZER LOGIC ---
+    function resumeAudioOutput(){
+      if(!outputSuspended() || document.hidden || userPausedPlayback) return;
+      audioCtx.resume().catch(() => logAudioDebug("audio resume blocked"));
+    }
+
     function initAudioContext() {
       if (audioCtx) return;
       const AudioContext = window.AudioContext || window.webkitAudioContext;
-      audioCtx = new AudioContext();
+      audioCtx = new AudioContext({ latencyHint: "playback" });
+      audioCtx.addEventListener("statechange", () => {
+        if(!playAttempt) return;
+        logAudioDebug("context");
+        playAttempt.progressAt = performance.now();
+        updateTelemetry();
+        if(!audioPlayer.paused) resumeAudioOutput();
+      });
       analyser = audioCtx.createAnalyser();
       analyser.fftSize = 64; 
       analyser.smoothingTimeConstant = 0.8;
@@ -1090,9 +1135,29 @@
       try { await navigator.clipboard.writeText(text); return true; } 
       catch { 
         const t = document.createElement("textarea"); t.value=text; 
-        document.body.appendChild(t); t.select(); document.execCommand("copy"); document.body.removeChild(t);
-        return true;
+        document.body.appendChild(t); t.select();
+        try { return document.execCommand("copy"); }
+        catch { return false; }
+        finally { t.remove(); }
       }
+    }
+    if(audioDiagnostics){
+      const row = telemetryText.parentElement;
+      row.style.cursor = "pointer";
+      row.setAttribute("role", "button");
+      row.tabIndex = 0;
+      row.addEventListener("keydown", e => {
+        if(e.key !== "Enter" && e.key !== " ") return;
+        e.preventDefault();
+        e.stopPropagation();
+        row.click();
+      });
+      row.addEventListener("click", async () => {
+        recordAudioSample("tap");
+        const header = "sec event state media buffer ready net context clock level";
+        const copied = await copyToClip([header, ...audioHistory].join("\n"));
+        telemetryText.innerText = copied ? "AUDIO LOG COPIED" : "COPY FAILED";
+      });
     }
     window.copyTrack = function(el){
       const txt = el.dataset.track;
@@ -1207,7 +1272,7 @@
         enterPromptState();
         if(userPausedPlayback) {
           userPausedPlayback = false;
-          if(audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+          resumeAudioOutput();
           if(audioPlayer.error || audioPlayer.ended || audioPlayer.readyState < 3) openStream();
           else requestPlayback();
         } else {
@@ -1450,9 +1515,7 @@
       
       // Init Audio Context on user action
       if(!audioCtx) initAudioContext();
-      if(audioCtx && audioCtx.state === 'suspended') {
-        audioCtx.resume();
-      }
+      resumeAudioOutput();
 
       appState = STATEPLAY;
       currentStation = st;
@@ -1460,6 +1523,7 @@
       userPausedPlayback = false;
       reconnectAttempts = 0;
       lastReconnectMessageAt = 0;
+      audioHistory.length = 0;
       setLastStationId(st.id);
       updatePathDisplay();
       refreshStationHighlight();
@@ -1501,9 +1565,14 @@
     }
 
     function requestPlayback(){
-      const attempt = { started: false, position: audioPlayer.currentTime, progressAt: performance.now() };
-      playAttempt = attempt;
+      const now = performance.now();
+      playAttempt = { started: false, position: audioPlayer.currentTime, progressAt: now, dataAt: now };
       setStreamState("CONNECTING");
+      playMedia(playAttempt);
+      updateStatus();
+    }
+
+    function playMedia(attempt){
       audioPlayer.play().catch(err => {
         // Switching stations or retrying aborts the old play() asynchronously.
         if(playAttempt !== attempt) return;
@@ -1516,10 +1585,9 @@
           updateStatus();
           return;
         }
-        logAudioDebug(`play failed: ${err.message}`);
+        logAudioDebug(`play failed: ${err.name}`);
         retryStream("connection failed", { alternate: true });
       });
-      updateStatus();
     }
 
     function cancelPlaybackAttempt(){
@@ -1569,12 +1637,15 @@
       }
     }
 
-    function scheduleUnexpectedPauseRecovery(reason){
+    function scheduleUnexpectedPauseRecovery(){
       if(!playAttempt || userPausedPlayback) return;
       clearPauseRecoveryTimer();
       pauseRecoveryTimer = setTimeout(() => {
         pauseRecoveryTimer = null;
-        if(audioPlayer.paused) retryStream(reason, { immediate: true });
+        if(!playAttempt || userPausedPlayback || !audioPlayer.paused) return;
+        resumeAudioOutput();
+        playAttempt.progressAt = performance.now();
+        playMedia(playAttempt);
       }, 1600);
     }
 
@@ -1615,7 +1686,8 @@
       if(!attempt?.started || audioPlayer.currentTime === attempt.position) return;
       attempt.position = audioPlayer.currentTime;
       attempt.progressAt = performance.now();
-      if(streamState === "BUFFERING" && audioPlayer.readyState >= 3) setStreamState("ONLINE");
+      attempt.nudged = false;
+      if(streamState !== "ONLINE" && audioPlayer.readyState >= 3) setStreamState("ONLINE");
     }
 
     function checkPlaybackProgress(){
@@ -1623,9 +1695,29 @@
       if(!attempt || userPausedPlayback || audioPlayer.paused) return;
       // Background tabs can throttle timeupdate, and stalled downloads can still play from the buffer.
       notePlaybackProgress();
+      const now = performance.now();
+      if(outputSuspended()){
+        // Replacing src discards the buffer and cannot wake the Web Audio output.
+        attempt.progressAt = now;
+        return;
+      }
+      const idle = now - attempt.progressAt;
+      if(attempt.started && idle >= 1500 && streamState === "ONLINE"){
+        setStreamState(audioPlayer.readyState < 3 ? "BUFFERING" : "AUDIO HOLD");
+      }
       // HLS needs time to fetch the playlist and several segments.
       const timeout = (attempt.started ? STALL_MS : CONNECT_MS) * (currentStreamInfo === "HLS" ? 2 : 1);
-      if(performance.now() - attempt.progressAt < timeout) return;
+      if(idle < timeout) return;
+      if(attempt.started && audioPlayer.readyState >= 3 && !attempt.nudged){
+        attempt.nudged = true;
+        attempt.progressAt = now;
+        logAudioDebug("resume buffered audio");
+        audioPlayer.pause();
+        playMedia(attempt);
+        return;
+      }
+      // A slow connection can still be refilling the buffer. Give it a bounded grace period.
+      if(now - attempt.dataAt < timeout && idle < timeout * 3) return;
       retryStream(attempt.started ? "playback stalled" : "connection timeout", {
         immediate: true, alternate: !attempt.started
       });
@@ -1654,6 +1746,18 @@
         .trim();
     }
 
+    function scheduleIcyTitle(st, url, delay){
+      icyMetadataTimer = setTimeout(() => {
+        icyMetadataTimer = null;
+        if(!playAttempt || currentStation !== st || currentStreamUrl !== url) return;
+        if(document.hidden || visibleStreamState() !== "ONLINE"){
+          scheduleIcyTitle(st, url, 10000);
+          return;
+        }
+        startIcyMetadata(st, url);
+      }, delay);
+    }
+
     async function startIcyMetadata(st, url){
       stopIcyMetadata();
       if(!supportsIcyMetadata(st, url)) return;
@@ -1661,6 +1765,9 @@
       const token = ++icyMetadataToken;
       const controller = new AbortController();
       icyMetadataController = controller;
+      // ICY uses a second copy of the stream. On phones read only the current title.
+      const deadline = sampleIcyTitles ? setTimeout(() => controller.abort(), 6000) : null;
+      let readable = false;
 
       try {
         const r = await fetch(url, {
@@ -1669,7 +1776,8 @@
           signal: controller.signal
         });
         const metaint = Number(r.headers.get("icy-metaint"));
-        if(token !== icyMetadataToken || !r.body || !metaint) return;
+        if(token !== icyMetadataToken || !r.body || !Number.isSafeInteger(metaint) || metaint <= 0) return;
+        readable = true;
 
         const reader = r.body.getReader();
         let bytesUntilMeta = metaint;
@@ -1699,7 +1807,10 @@
                 pendingMeta = [];
                 const meta = decodeIcyMetadataBytes(metaBytes);
                 const title = parseIcyStreamTitle(meta);
-                if(title) publishNowPlaying(title);
+                if(title){
+                  publishNowPlaying(title);
+                  if(sampleIcyTitles) return;
+                }
                 bytesUntilMeta = metaint;
               }
               continue;
@@ -1726,13 +1837,19 @@
           print(`icy: ${escapeHtml(e.message)}`, "c-dim");
         }
       } finally {
+        clearTimeout(deadline);
         // A server without readable ICY headers may still send audio indefinitely.
-        if(icyMetadataController === controller) stopIcyMetadata();
+        if(icyMetadataController === controller){
+          stopIcyMetadata();
+          if(sampleIcyTitles && readable) scheduleIcyTitle(st, url, 30000);
+        }
       }
     }
 
     function stopIcyMetadata(){
       icyMetadataToken++;
+      clearTimeout(icyMetadataTimer);
+      icyMetadataTimer = null;
       if(icyMetadataController){
         icyMetadataController.abort();
         icyMetadataController = null;
@@ -1793,6 +1910,7 @@
       updateTelemetry();
       setInterval(() => {
         checkPlaybackProgress();
+        recordAudioSample("tick");
         updateTelemetry();
       }, 1000);
       requestAnimationFrame(() => {
@@ -1820,10 +1938,21 @@
       }
     });
 
+    function wakeActiveOutput(){
+      if(playAttempt && !audioPlayer.paused) resumeAudioOutput();
+    }
+    document.addEventListener("visibilitychange", wakeActiveOutput);
+    document.addEventListener("pointerdown", wakeActiveOutput, { passive: true });
+    audioPlayer.addEventListener("progress", () => {
+      if(playAttempt) playAttempt.dataAt = performance.now();
+    });
     audioPlayer.addEventListener("timeupdate", notePlaybackProgress);
     audioPlayer.addEventListener("waiting", () => {
       logAudioDebug("waiting");
-      if(playAttempt?.started && !audioPlayer.paused) setStreamState("BUFFERING");
+      if(playAttempt?.started && !audioPlayer.paused){
+        setStreamState("BUFFERING");
+        if(sampleIcyTitles) icyMetadataController?.abort();
+      }
     });
     audioPlayer.addEventListener("stalled", () => {
       logAudioDebug("stalled");
@@ -1833,11 +1962,12 @@
       logAudioDebug("playing");
       if(!playAttempt || audioPlayer.paused || userPausedPlayback) return;
       clearPauseRecoveryTimer();
+      resumeAudioOutput();
       setStreamState("ONLINE");
+      playAttempt.progressAt = performance.now();
       if(playAttempt.started) return;
       playAttempt.started = true;
       playAttempt.position = audioPlayer.currentTime;
-      playAttempt.progressAt = performance.now();
       reconnectAttempts = 0;
       if(!playbackStartedAt){
         playbackStartedAt = Date.now();
@@ -1846,6 +1976,7 @@
       startRadioKeepAlive();
       drawVisualizer();
       if(supportsNowPlaying(currentStation)) startPolling(currentStation.id);
+      else if(sampleIcyTitles && supportsIcyMetadata(currentStation, currentStreamUrl)) scheduleIcyTitle(currentStation, currentStreamUrl, 2500);
       else startIcyMetadata(currentStation, currentStreamUrl);
       updateStatus();
     });
@@ -1853,7 +1984,7 @@
       logAudioDebug("pause");
       if(!hasActivePlayback() || !audioPlayer.paused) return;
       if(userPausedPlayback) setStreamState("PAUSED");
-      else scheduleUnexpectedPauseRecovery("unexpected pause");
+      else scheduleUnexpectedPauseRecovery();
     });
     audioPlayer.addEventListener("error", () => {
       logAudioDebug("error");
