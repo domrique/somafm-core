@@ -122,7 +122,7 @@ test("the first confirmed Android stall enables buffering across single-feed sta
   await run("playStation(1)");
   assert.equal(requests[2].url, "blob:local");
   await run('stations[0].fallbackUrls = ["https://backup.invalid/live"]; playStation(0)');
-  assert.equal(requests[3].url, "https://test.invalid/first");
+  assert.equal(requests[3].url, "blob:local");
   await run('stations[1].streamUrl = "https://test.invalid/live.m3u8"; playStation(1)');
   assert.equal(requests[4].url, "https://test.invalid/live.m3u8");
 });
@@ -134,27 +134,27 @@ test("refill keeps queued audio, ignores the superseded socket and survives one 
   assert.equal(feeds[0].opts.mode, "cors");
   assert.equal(feeds[0].opts.credentials, "omit");
   feeds[0].respond();
-  feeds[0].controller.enqueue(new Uint8Array(64000));
+  feeds[0].controller.enqueue(new Uint8Array(192000));
   await settle();
   assert.deepEqual(queue.appends, []);
-  feeds[0].controller.enqueue(new Uint8Array(64000));
+  feeds[0].controller.enqueue(new Uint8Array(192000));
   await settle();
-  assert.deepEqual(queue.appends, [128000]);
+  assert.deepEqual(queue.appends, [384000]);
   queue.finish();
   emit("playing");
   audio.currentTime = 2;
   tick(2000);
   assert.equal(feeds.length, 1);
-  audio.currentTime = 3.5;
-  tick(1500);
+  audio.currentTime = 5.5;
+  tick(3500);
   assert.equal(feeds.length, 2);
+  assert.ok(run("bufferedSeconds()") > 15);
   assert.ok(!feeds[0].opts.signal.aborted);
   feeds[1].respond("text/html", false);
   await settle();
   assert.ok(feeds[1].opts.signal.aborted);
   assert.ok(!feeds[0].opts.signal.aborted);
-  audio.currentTime = 4.5;
-  tick(1000);
+  tick(1300);
   assert.equal(feeds.length, 3);
   feeds[2].respond();
   await settle();
@@ -164,8 +164,8 @@ test("refill keeps queued audio, ignores the superseded socket and survives one 
   assert.ok(feeds[0].opts.signal.aborted);
   feeds[0].controller.enqueue(new Uint8Array(500));
   await settle();
-  assert.equal(queue.timestampOffset, 8);
-  assert.deepEqual(queue.appends, [128000, 80000]);
+  assert.equal(queue.timestampOffset, 24);
+  assert.deepEqual(queue.appends, [384000, 80000]);
   assert.equal(run("streamState"), "ONLINE");
   assert.equal(requests.length, 1);
   queue.finish();
@@ -174,6 +174,65 @@ test("refill keeps queued audio, ignores the superseded socket and survives one 
   assert.deepEqual(revoked, ["blob:local"]);
   tick(15000);
   assert.equal(feeds.length, 3);
+});
+
+test("buffered radio rotates official backups when refills keep failing", async () => {
+  const { audio, run, tick, emit, open, feeds, queue, settle, requests } = setupBuffer("?buffer=1&diag=1");
+  await run('stations[0].fallbackUrls = ["https://backup.invalid/one", "https://backup.invalid/two"]; playStation(0)');
+  assert.equal(requests[0].url, "blob:local");
+  open();
+  assert.equal(feeds[0].url, "https://test.invalid/first");
+  feeds[0].respond();
+  feeds[0].controller.enqueue(new Uint8Array(384000));
+  await settle();
+  queue.finish();
+  emit("playing");
+  audio.currentTime = 1;
+  tick(1000);
+  audio.currentTime = 5.6;
+  tick(4500);
+  assert.equal(feeds.length, 2);
+  assert.equal(feeds[1].url, "https://test.invalid/first");
+  assert.ok(!feeds[0].opts.signal.aborted);
+  feeds[1].respond("text/html", false);
+  await settle();
+  assert.ok(feeds[1].opts.signal.aborted);
+  assert.ok(!feeds[0].opts.signal.aborted);
+  tick(1300);
+  assert.equal(feeds.length, 3);
+  assert.equal(feeds[2].url, "https://backup.invalid/one");
+  feeds[2].respond("text/html", false);
+  await settle();
+  assert.ok(feeds[2].opts.signal.aborted);
+  tick(1800);
+  assert.equal(feeds.length, 4);
+  assert.equal(feeds[3].url, "https://test.invalid/first");
+  feeds[3].respond();
+  await settle();
+  feeds[3].controller.enqueue(new Uint8Array(64000));
+  await settle();
+  queue.finish();
+  assert.ok(feeds[0].opts.signal.aborted);
+  assert.ok(!feeds[3].opts.signal.aborted);
+  assert.equal(queue.timestampOffset, 24);
+  assert.equal(queue.appends.at(-1), 64000);
+  assert.equal(queue.end, 28);
+  audio.currentTime = 10.6;
+  tick(5500);
+  assert.equal(feeds.length, 5);
+  assert.equal(feeds[4].url, "https://backup.invalid/two");
+  assert.match(run("audioHistory.join('\\n')"), /refill-alt/);
+});
+
+test("Hirschmilch stations use buffered radio with their official backups", async () => {
+  const { run, open, feeds } = setupBuffer("?buffer=1");
+  await run("stations = loadStations(); playStation(findStationIndexById('hirschmilch-electronic'))");
+  assert.equal(run("playAttempt.radio.urls.length"), 3);
+  assert.equal(run("playAttempt.radio.urls[1]"), "https://hirschmilch.de:7000/electronic.mp3");
+  assert.equal(run("playAttempt.radio.urls[2]"), "https://xfer.hirschmilch.de:8001/electronic.mp3");
+  assert.equal(run("stations.filter(s => s.id.startsWith('hirschmilch-') && s.fallbackUrls?.length === 2).length"), 6);
+  open();
+  assert.equal(feeds[0].url, "https://hirschmilch.de:7501/electronic.mp3");
 });
 
 test("the Hirschmilch trace leaves time for a slow refill and accepts only one reader", async () => {
@@ -187,7 +246,7 @@ test("the Hirschmilch trace leaves time for a slow refill and accepts only one r
       await settle();
       queue.finish();
     };
-    await send(0, 272000);
+    await send(0, 384000);
     emit("playing");
     audio.currentTime = 2.8;
     tick(2800);
@@ -195,38 +254,43 @@ test("the Hirschmilch trace leaves time for a slow refill and accepts only one r
     audio.currentTime = 7.8;
     tick(5000);
     assert.equal(feeds.length, 1);
-    await send(0, 80000);
     audio.currentTime = 12.89;
     tick(5100);
-    assert.equal(feeds.length, 1);
-    audio.currentTime = 13.87;
-    tick(1000);
     assert.equal(feeds.length, 2);
-    assert.ok(run("bufferedSeconds()") > 10);
+    assert.ok(run("bufferedSeconds()") > 13);
     feeds[1].respond();
     await settle();
-    audio.currentTime = 21.57;
-    tick(7700);
+    audio.currentTime = 16.89;
+    tick(8000);
+    assert.ok(feeds[1].opts.signal.aborted);
     assert.equal(feeds.length, 2);
-    assert.ok(!feeds.some(f => f.opts.signal.aborted));
+    tick(100);
+    assert.equal(feeds.length, 3);
+    assert.ok(!feeds[0].opts.signal.aborted);
+    assert.ok(run("bufferedSeconds()") > 9);
     if (winner === "stop") {
       run("stopPlayback()");
       assert.ok(feeds.every(f => f.opts.signal.aborted));
-      feeds[1].controller.enqueue(new Uint8Array(500));
+      feeds[2].controller.enqueue(new Uint8Array(500));
       await settle();
-      assert.equal(queue.end, 24);
+      assert.equal(queue.end, 26);
       continue;
     }
-    const first = winner === "original" ? 0 : 1;
+    const first = winner === "original" ? 0 : 2;
+    if (first === 2) {
+      feeds[2].respond();
+      await settle();
+    }
     await send(first, 160000);
-    assert.ok(feeds[1 - first].opts.signal.aborted);
+    const other = winner === "original" ? 2 : 0;
+    assert.ok(feeds[other].opts.signal.aborted);
     assert.ok(!feeds[first].opts.signal.aborted);
-    feeds[1 - first].controller.enqueue(new Uint8Array(500));
+    feeds[other].controller.enqueue(new Uint8Array(500));
     await settle();
-    assert.equal(queue.end, 34);
+    assert.equal(queue.end, 36);
     assert.equal(requests.length, 1);
     assert.equal(run("streamState"), "ONLINE");
-    assert.equal(queue.timestampOffset, first ? 24 : undefined);
+    assert.equal(queue.timestampOffset, first === 0 ? undefined : 26);
   }
 });
 
@@ -235,23 +299,23 @@ test("a refill can finish after the old stream ends, without a second retry", as
   await run("playStation(0)");
   open();
   feeds[0].respond();
-  feeds[0].controller.enqueue(new Uint8Array(256000));
+  feeds[0].controller.enqueue(new Uint8Array(384000));
   await settle();
   queue.finish();
   emit("playing");
-  audio.currentTime = 6;
-  tick(6000);
+  audio.currentTime = 5.5;
+  tick(5500);
+  assert.equal(feeds.length, 2);
   feeds[0].controller.close();
   await settle();
-  audio.currentTime = 12;
-  tick(6000);
   assert.equal(feeds.length, 2);
   assert.ok(!feeds[1].opts.signal.aborted);
   feeds[1].respond();
+  await settle();
   feeds[1].controller.enqueue(new Uint8Array(16000));
   await settle();
-  assert.equal(queue.end, 17);
-  assert.equal(queue.timestampOffset, 16);
+  assert.equal(queue.end, 25);
+  assert.equal(queue.timestampOffset, 24);
 });
 
 test("a partial AAC prefill is played even when the network stops sending", async () => {
@@ -319,8 +383,9 @@ test("the ordinary player has no log controls or audio history, even with buffer
 test("COPY LOG in diagnostic mode copies only recent diagnostics and leaves playback alone", async () => {
   let copied;
   const { run, emit, tick, requests } = setup({
-    window: { location: { search: "?diag=1" } },
+    window: Object.assign(new EventTarget(), { location: { search: "?diag=1" } }),
     navigator: { clipboard: { writeText: async text => { copied = text; } } },
+    Event,
   });
   assert.equal(run("copyLogButton.hidden"), false);
   await run("copyAudioLog()");
@@ -328,12 +393,17 @@ test("COPY LOG in diagnostic mode copies only recent diagnostics and leaves play
   assert.equal(run("copyLogButton.textContent"), "PLAY FIRST");
   await run("playStation(0)");
   emit("playing");
-  run('for(let i = 0; i < 50; i++) recordAudioSample("tick")');
+  run('for(let i = 0; i < 200; i++) recordAudioSample("tick")');
+  run('document.hidden = true; document.dispatchEvent(new Event("visibilitychange")); navigator.onLine = false; window.dispatchEvent(new Event("offline"))');
   emit("waiting");
   await run("copyAudioLog()");
-  assert.equal(copied.split("\n").length, 41);
+  assert.equal(copied.split("\n").length, 121);
   assert.match(copied, /waiting/);
   assert.match(copied, /tap BUFFERING/);
+  assert.match(copied, /visible online$/m);
+  assert.match(copied, /hidden online$/m);
+  assert.match(copied, /network-offline .* hidden offline$/m);
+  assert.match(copied, /^sec .*page network$/m);
   assert.doesNotMatch(copied, /https?:|test\.invalid/);
   assert.equal(run("copyLogButton.textContent"), "COPIED");
   tick(3000);

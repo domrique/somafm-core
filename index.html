@@ -480,12 +480,12 @@
       ext("24dubstep", "24Dubstep DropZone", "dubstep", "Dubstep and 140 pressure from the Polish underground.", "https://stream.24dubstep.pl/radio/8000/mp3_normal"),
 
       // --- psy / techno / club ---
-      ext("hirschmilch-psytrance", "Hirschmilch Psytrance", "psytrance", "Full-throttle psytrance from the German underground feed.", "https://hirschmilch.de:7501/psytrance.mp3"),
-      ext("hirschmilch-progressive", "Hirschmilch Progressive", "progressive", "Rolling progressive trance and deep hypnotic drive.", "https://hirschmilch.de:7501/progressive.mp3"),
-      ext("hirschmilch-prog-house", "Hirschmilch Prog-House", "prog-house", "Long-form progressive house with a night-drive pulse.", "https://hirschmilch.de:7501/prog-house.mp3"),
-      ext("hirschmilch-electronic", "Hirschmilch Electronic", "electronic", "Clean electronic cuts from melodic to club-adjacent.", "https://hirschmilch.de:7501/electronic.mp3"),
-      ext("hirschmilch-techno", "Hirschmilch Techno", "techno", "Straight machine rhythm from the Hirschmilch bunker.", "https://hirschmilch.de:7501/techno.mp3"),
-      ext("hirschmilch-chillout", "Hirschmilch Chillout", "chillout", "Downtempo psy-flavored decompression after the tunnel.", "https://hirschmilch.de:7501/chillout.mp3"),
+      ext("hirschmilch-psytrance", "Hirschmilch Psytrance", "psytrance", "Full-throttle psytrance from the German underground feed.", "https://hirschmilch.de:7501/psytrance.mp3", ["https://hirschmilch.de:7000/psytrance.mp3", "https://xfer.hirschmilch.de:8001/psytrance.mp3"]),
+      ext("hirschmilch-progressive", "Hirschmilch Progressive", "progressive", "Rolling progressive trance and deep hypnotic drive.", "https://hirschmilch.de:7501/progressive.mp3", ["https://hirschmilch.de:7000/progressive.mp3", "https://xfer.hirschmilch.de:8001/progressive.mp3"]),
+      ext("hirschmilch-prog-house", "Hirschmilch Prog-House", "prog-house", "Long-form progressive house with a night-drive pulse.", "https://hirschmilch.de:7501/prog-house.mp3", ["https://hirschmilch.de:7000/prog-house.mp3", "https://xfer.hirschmilch.de:8001/prog-house.mp3"]),
+      ext("hirschmilch-electronic", "Hirschmilch Electronic", "electronic", "Clean electronic cuts from melodic to club-adjacent.", "https://hirschmilch.de:7501/electronic.mp3", ["https://hirschmilch.de:7000/electronic.mp3", "https://xfer.hirschmilch.de:8001/electronic.mp3"]),
+      ext("hirschmilch-techno", "Hirschmilch Techno", "techno", "Straight machine rhythm from the Hirschmilch bunker.", "https://hirschmilch.de:7501/techno.mp3", ["https://hirschmilch.de:7000/techno.mp3", "https://xfer.hirschmilch.de:8001/techno.mp3"]),
+      ext("hirschmilch-chillout", "Hirschmilch Chillout", "chillout", "Downtempo psy-flavored decompression after the tunnel.", "https://hirschmilch.de:7501/chillout.mp3", ["https://hirschmilch.de:7000/chillout.mp3", "https://xfer.hirschmilch.de:8001/chillout.mp3"]),
       ext("deep-dub-tech", "Deep Dub Tech Radio", "dub-techno", "Dub techno and deep techno pressure: cavernous chords and slow pulse.", "https://listen5.myradio24.com/ddtradio"),
       ext("dmt-fm", "DMT FM", "psytrance", "UK psytrance 24/7: goa, prog, night and forest plus guest shows.", "https://dc1.serverse.com/proxy/ywycfrxn/stream"),
       ext("radiozora-chill", "RadiOzora Chill", "psychill", "Ozora festival chill channel: psychill, psybient and slow psychedelic drift.", "https://chill.out.airtime.pro/chill_a"),
@@ -651,10 +651,12 @@
     let playAttempt = null;
     const STALL_MS = 4000;
     const CONNECT_MS = 8000;
-    const RADIO_RESERVE_SECONDS = 8;
+    const RADIO_RESERVE_SECONDS = 24;
     const RADIO_REFILL_SECONDS = 5;
-    // Leave room for a full connection timeout plus the one-second watchdog tick.
-    const RADIO_EARLY_REFILL_SECONDS = CONNECT_MS / 1000 + 3;
+    const RADIO_PREFILL_MAX_MS = 8000;
+    const RADIO_REFILL_MIN_MS = 2000;
+    const RADIO_REFILL_MARGIN_SECONDS = 1.5;
+    const RADIO_SILENCE_REFILL_MS = 5500;
     let reconnectTimer = null;
     let reconnectAttempts = 0;
     let lastReconnectMessageAt = 0;
@@ -1044,9 +1046,11 @@
         audioPlayer.readyState, audioPlayer.networkState, audioCtx?.state,
         audioCtx?.currentTime.toFixed(2), level,
         playAttempt ? ((now - playAttempt.dataAt)/1000).toFixed(1) : "-",
-        `${id}@${feed}/${currentStreamInfo}${playAttempt?.radio ? "+MSE" : ""}`
+        `${id}@${feed}/${currentStreamInfo}${playAttempt?.radio ? "+MSE" : ""}`,
+        document.hidden ? "hidden" : "visible",
+        navigator.onLine === false ? "offline" : "online"
       ].join(" "));
-      if(audioHistory.length > 40) audioHistory.shift();
+      if(audioHistory.length > 120) audioHistory.shift();
     }
 
     function logAudioDebug(eventName){
@@ -1251,7 +1255,7 @@
       if(!audioDiagnostics) return;
       recordAudioSample("tap");
       if(!audioHistory.length) return showCopyResult("PLAY FIRST");
-      const header = "sec event state media buffer ready net context clock level sinceProgress station@feed/format";
+      const header = "sec event state media buffer ready net context clock level sinceProgress station@feed/format page network";
       const text = [header, ...audioHistory].join("\n");
       if(await copyToClip(text)) return showCopyResult("COPIED");
       const field = logDialog.querySelector("textarea");
@@ -1718,7 +1722,7 @@
     // feeds Web Audio; only the network reader changes during a refill.
     function canBufferRadio(){
       if(!preferBuffer || bufferFailed || currentStation.source !== "external" ||
-          currentStation.fallbackUrls?.length || !currentStreamUrl.startsWith("https://") ||
+          !currentStreamUrl.startsWith("https://") ||
           currentStreamInfo === "HLS" || !window.MediaSource?.isTypeSupported ||
           !window.ReadableStream || window.Capacitor?.isNativePlatform?.()) return false;
       if(currentStreamInfo.startsWith("AAC")) return MediaSource.isTypeSupported("audio/aac");
@@ -1728,7 +1732,10 @@
 
     class RadioBuffer {
       constructor(url){
-        this.url = url;
+        this.urls = [url, ...(currentStation.fallbackUrls || [])].filter((u, i, all) =>
+          typeof u === "string" && u.startsWith("https://") && all.indexOf(u) === i);
+        if(!this.urls.length) this.urls = [url];
+        this.connects = 0;
         this.media = new MediaSource();
         this.src = URL.createObjectURL(this.media);
         this.media.addEventListener("sourceopen", () => this.connect(), { once:true });
@@ -1761,10 +1768,13 @@
       }
 
       connectFailed(){
+        const fast = performance.now() - (this.attemptAt ?? 0) < 1500;
         this.cancelConnect();
         if(!this.primed) return this.fallback();
         this.failures++;
-        this.retryAt = performance.now() + 750;
+        // Retry slow timeouts promptly while the queue still has sound. Back off
+        // when a server answers immediately with an error.
+        this.retryAt = performance.now() + (fast ? Math.min(3000, 750 + 500 * this.failures) : 100);
         logAudioDebug("refill-failed");
       }
 
@@ -1773,14 +1783,26 @@
         // Keep the old reader alive until either request delivers audio bytes.
         // Response headers alone are not sufficient to replace a live stream.
         const controller = this.opening = new AbortController();
-        this.connectAt = performance.now();
+        this.connectAt = this.attemptAt = performance.now();
+        // Fix the time budget for this attempt so a draining queue does not
+        // keep shortening the wait for a slow response mid-flight.
+        this.connectTimeout = this.queue
+          ? Math.max(RADIO_REFILL_MIN_MS, Math.min(CONNECT_MS, (bufferedSeconds() - RADIO_REFILL_MARGIN_SECONDS) * 1000))
+          : CONNECT_MS;
+        // Prefer fresh connections to the primary endpoint, alternating with
+        // official backups only when consecutive attempts keep failing.
+        const alternates = this.urls.length - 1;
+        const attempt = this.connects++;
+        const url = alternates <= 0 || attempt < 2 || attempt % 2
+          ? this.urls[0]
+          : this.urls[1 + (((attempt - 2) / 2) % alternates)];
         if(this.queue){
-          logAudioDebug("refill");
+          logAudioDebug(url === this.urls[0] ? "refill" : "refill-alt");
           icyMetadataController?.abort();
         }
         let reader, first, mime, rate;
         try{
-          const response = await fetch(this.url, {
+          const response = await fetch(url, {
             mode:"cors", credentials:"omit", cache:"no-store", referrerPolicy:"no-referrer",
             signal:controller.signal
           });
@@ -1817,6 +1839,7 @@
             // Hold the initial burst before the first append so play() can
             // still be called synchronously from the user's tap.
             this.target = Math.max(32, Math.min(320, rate)) * 125 * RADIO_RESERVE_SECONDS;
+            logAudioDebug("buffer-start");
           } else {
             // Discard the partial frame from the old socket, keeping queued audio.
             this.queue.abort();
@@ -1846,7 +1869,7 @@
           if(!this.bytes) this.firstByteAt = now;
           this.pending.push(data);
           this.bytes += data.length;
-          if(this.bytes >= this.target || now - this.firstByteAt >= 6000) this.flush();
+          if(this.bytes >= this.target || now - this.firstByteAt >= RADIO_PREFILL_MAX_MS) this.flush();
           else this.pump();
         }
       }
@@ -1909,7 +1932,7 @@
       check(now){
         if(!playAttempt.started && now - this.openedAt > 16000) return this.fallback();
         if(this.connectAt != null){
-          if(now - this.connectAt >= CONNECT_MS){
+          if(now - this.connectAt >= this.connectTimeout){
             if(!this.queue && !this.retriedStart){
               this.retriedStart = true;
               this.openedAt = now;
@@ -1922,9 +1945,8 @@
         }
         if(this.retryAt != null){
           const ahead = bufferedSeconds();
-          if(this.failures >= 2){
-            if(ahead < 0.2) this.fallback();
-          } else if(now >= this.retryAt && ahead < RADIO_EARLY_REFILL_SECONDS && !this.queue.updating){
+          if(this.failures >= 2 && ahead < 0.2) this.fallback();
+          else if(now >= this.retryAt && !this.queue.updating){
             this.retryAt = null;
             this.connect();
           }
@@ -1938,12 +1960,10 @@
           return;
         }
         if(!this.reading) this.pump();
-        // Some stations normally deliver bursts five seconds apart. With a
-        // large reserve, tolerate that cadence before opening a second request.
-        const ahead = bufferedSeconds();
-        const urgent = ahead < RADIO_REFILL_SECONDS && silentFor >= 3000;
-        const early = ahead < RADIO_EARLY_REFILL_SECONDS && silentFor >= 5500;
-        if(this.primed && (urgent || early)) this.connect();
+        // Some stations normally deliver bursts a few seconds apart. Keep the
+        // old reader, but start looking for a fresh one once silence is unusual.
+        const urgent = bufferedSeconds() < RADIO_REFILL_SECONDS && silentFor >= 3000;
+        if(this.primed && (urgent || silentFor >= RADIO_SILENCE_REFILL_MS)) this.connect();
       }
     }
 
@@ -2367,7 +2387,14 @@
     function wakeActiveOutput(){
       if(playAttempt && !audioPlayer.paused) resumeAudioOutput();
     }
-    document.addEventListener("visibilitychange", wakeActiveOutput);
+    document.addEventListener("visibilitychange", () => {
+      wakeActiveOutput();
+      logAudioDebug(document.hidden ? "hidden" : "visible");
+    });
+    window.addEventListener?.("online", () => logAudioDebug("network-online"));
+    window.addEventListener?.("offline", () => logAudioDebug("network-offline"));
+    document.addEventListener("freeze", () => logAudioDebug("page-freeze"));
+    document.addEventListener("resume", () => logAudioDebug("page-resume"));
     document.addEventListener("pointerdown", wakeActiveOutput, { passive: true });
     audioPlayer.addEventListener("progress", () => {
       if(!playAttempt || playAttempt.radio) return;

@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "generatedAt": "2026-11-27T00:51:01.014Z",
+  "generatedAt": "2026-12-29T01:58:10.285Z",
   "count": 126,
   "stations": [
     {
@@ -149,42 +149,66 @@
       "name": "Hirschmilch Psytrance",
       "genre": "psytrance",
       "description": "Full-throttle psytrance from the German underground feed.",
-      "streamUrl": "https://hirschmilch.de:7501/psytrance.mp3"
+      "streamUrl": "https://hirschmilch.de:7501/psytrance.mp3",
+      "fallbackUrls": [
+        "https://hirschmilch.de:7000/psytrance.mp3",
+        "https://xfer.hirschmilch.de:8001/psytrance.mp3"
+      ]
     },
     {
       "id": "hirschmilch-progressive",
       "name": "Hirschmilch Progressive",
       "genre": "progressive",
       "description": "Rolling progressive trance and deep hypnotic drive.",
-      "streamUrl": "https://hirschmilch.de:7501/progressive.mp3"
+      "streamUrl": "https://hirschmilch.de:7501/progressive.mp3",
+      "fallbackUrls": [
+        "https://hirschmilch.de:7000/progressive.mp3",
+        "https://xfer.hirschmilch.de:8001/progressive.mp3"
+      ]
     },
     {
       "id": "hirschmilch-prog-house",
       "name": "Hirschmilch Prog-House",
       "genre": "prog-house",
       "description": "Long-form progressive house with a night-drive pulse.",
-      "streamUrl": "https://hirschmilch.de:7501/prog-house.mp3"
+      "streamUrl": "https://hirschmilch.de:7501/prog-house.mp3",
+      "fallbackUrls": [
+        "https://hirschmilch.de:7000/prog-house.mp3",
+        "https://xfer.hirschmilch.de:8001/prog-house.mp3"
+      ]
     },
     {
       "id": "hirschmilch-electronic",
       "name": "Hirschmilch Electronic",
       "genre": "electronic",
       "description": "Clean electronic cuts from melodic to club-adjacent.",
-      "streamUrl": "https://hirschmilch.de:7501/electronic.mp3"
+      "streamUrl": "https://hirschmilch.de:7501/electronic.mp3",
+      "fallbackUrls": [
+        "https://hirschmilch.de:7000/electronic.mp3",
+        "https://xfer.hirschmilch.de:8001/electronic.mp3"
+      ]
     },
     {
       "id": "hirschmilch-techno",
       "name": "Hirschmilch Techno",
       "genre": "techno",
       "description": "Straight machine rhythm from the Hirschmilch bunker.",
-      "streamUrl": "https://hirschmilch.de:7501/techno.mp3"
+      "streamUrl": "https://hirschmilch.de:7501/techno.mp3",
+      "fallbackUrls": [
+        "https://hirschmilch.de:7000/techno.mp3",
+        "https://xfer.hirschmilch.de:8001/techno.mp3"
+      ]
     },
     {
       "id": "hirschmilch-chillout",
       "name": "Hirschmilch Chillout",
       "genre": "chillout",
       "description": "Downtempo psy-flavored decompression after the tunnel.",
-      "streamUrl": "https://hirschmilch.de:7501/chillout.mp3"
+      "streamUrl": "https://hirschmilch.de:7501/chillout.mp3",
+      "fallbackUrls": [
+        "https://hirschmilch.de:7000/chillout.mp3",
+        "https://xfer.hirschmilch.de:8001/chillout.mp3"
+      ]
     },
     {
       "id": "deep-dub-tech",
@@ -913,5 +937,5 @@
       "streamUrl": "https://hls-01-gpm.hostingradio.ru/avtoradio495/64/playlist.m3u8"
     }
   ],
-  "hash": "5b86a574af2c"
+  "hash": "7adb19a38a2b"
 }
