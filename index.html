@@ -342,7 +342,8 @@
 
   <script>
     // --- DATA ---
-    const SOMA_CHANNELS_API = "https://api.somafm.com/channels.json";
+    const SOMA_CHANNELS_URLS = ["https://api.somafm.com/channels.json", "https://somafm.com/channels.json"];
+    const SOMA_CACHE_KEY = "somafmcore:somaChannels:1";
     const IS_ANDROID_APP = !!(
       (window.Capacitor && window.Capacitor.getPlatform && window.Capacitor.getPlatform() === "android")
       || (/Android/i.test(navigator.userAgent) && /wv/i.test(navigator.userAgent))
@@ -357,27 +358,59 @@
       "https://cdn.jsdelivr.net/gh/domrique/somafm-core@main/stations.json"
     ];
 
+    // Full SomaFM catalog as of 2026-12-29, including seasonal channels.
     const EXTENDED_STATIONS = [
-      { id:"groovesalad",    name:"Groove Salad",    streamUrl:"https://ice2.somafm.com/groovesalad-128-aac" },
-      { id:"dronezone",      name:"Drone Zone",      streamUrl:"https://ice2.somafm.com/dronezone-128-aac" },
-      { id:"deepspaceone",   name:"Deep Space One",  streamUrl:"https://ice2.somafm.com/deepspaceone-128-aac" },
-      { id:"suburbsofgoa",   name:"Suburbs of Goa",  streamUrl:"https://ice2.somafm.com/suburbsofgoa-128-aac" },
-      { id:"vaporwaves",     name:"Vaporwaves",      streamUrl:"https://ice2.somafm.com/vaporwaves-128-aac" },
-      { id:"darkzone",       name:"Dark Zone",       streamUrl:"https://ice2.somafm.com/darkzone-128-aac" },
-      { id:"defcon",         name:"DEF CON Radio",   streamUrl:"https://ice2.somafm.com/defcon-128-aac" },
-      { id:"secretagent",    name:"Secret Agent",    streamUrl:"https://ice2.somafm.com/secretagent-128-aac" },
-      { id:"lush",           name:"Lush",            streamUrl:"https://ice2.somafm.com/lush-128-aac" },
-      { id:"beatblender",    name:"Beat Blender",    streamUrl:"https://ice2.somafm.com/beatblender-128-aac" },
-      { id:"spacestation",   name:"Space Station",   streamUrl:"https://ice2.somafm.com/spacestation-128-aac" },
-      { id:"poptron",        name:"PopTron",         streamUrl:"https://ice2.somafm.com/poptron-128-aac" },
-      { id:"indiepop",       name:"Indie Pop Rocks", streamUrl:"https://ice2.somafm.com/indiepop-128-aac" },
-      { id:"fluid",          name:"Fluid",           streamUrl:"https://ice2.somafm.com/fluid-128-aac" },
-      { id:"cliqhop",        name:"Cliqhop idm",     streamUrl:"https://ice2.somafm.com/cliqhop-128-aac" },
-      { id:"dubstep",        name:"Dub Step Beyond", streamUrl:"https://ice2.somafm.com/dubstep-128-aac" },
-      { id:"u80s",           name:"Underground 80s", streamUrl:"https://ice2.somafm.com/u80s-128-aac" },
-      { id:"synphaera",      name:"Synphaera",       streamUrl:"https://ice2.somafm.com/synphaera-128-aac" },
-      { id:"thetrip",        name:"The Trip",        streamUrl:"https://ice2.somafm.com/thetrip-128-aac" },
-      { id:"thistle",        name:"ThistleRadio",    streamUrl:"https://ice2.somafm.com/thistle-128-aac" }
+      { id:"beatblender", name:"Beat Blender", streamUrl:"https://ice2.somafm.com/beatblender-128-aac" },
+      { id:"brfm", name:"Black Rock FM", streamUrl:"https://ice2.somafm.com/brfm-128-aac" },
+      { id:"bootliquor", name:"Boot Liquor", streamUrl:"https://ice2.somafm.com/bootliquor-128-aac" },
+      { id:"bossa", name:"Bossa Beyond", streamUrl:"https://ice2.somafm.com/bossa-128-aac" },
+      { id:"chillits", name:"Chillits Radio", streamUrl:"https://ice2.somafm.com/chillits-128-aac" },
+      { id:"christmas", name:"Christmas Lounge", streamUrl:"https://ice2.somafm.com/christmas-128-aac" },
+      { id:"xmasrocks", name:"Christmas Rocks!", streamUrl:"https://ice2.somafm.com/xmasrocks-128-aac" },
+      { id:"cliqhop", name:"cliqhop idm", streamUrl:"https://ice2.somafm.com/cliqhop-128-aac" },
+      { id:"covers", name:"Covers", streamUrl:"https://ice2.somafm.com/covers-128-aac" },
+      { id:"darkzone", name:"The Dark Zone", streamUrl:"https://ice2.somafm.com/darkzone-128-aac" },
+      { id:"deepspaceone", name:"Deep Space One", streamUrl:"https://ice2.somafm.com/deepspaceone-128-aac" },
+      { id:"defcon", name:"DEF CON Radio", streamUrl:"https://ice2.somafm.com/defcon-128-aac" },
+      { id:"deptstore", name:"Department Store Christmas", streamUrl:"https://ice2.somafm.com/deptstore-128-aac" },
+      { id:"digitalis", name:"Digitalis", streamUrl:"https://ice2.somafm.com/digitalis-128-aac" },
+      { id:"doomed", name:"Doomed", streamUrl:"https://ice2.somafm.com/doomed-128-aac" },
+      { id:"dronezone", name:"Drone Zone", streamUrl:"https://ice2.somafm.com/dronezone-128-aac" },
+      { id:"dz2", name:"Drone Zone 2", streamUrl:"https://ice2.somafm.com/dz2-128-aac" },
+      { id:"dubstep", name:"Dub Step Beyond", streamUrl:"https://ice2.somafm.com/dubstep-128-aac" },
+      { id:"fluid", name:"Fluid", streamUrl:"https://ice2.somafm.com/fluid-128-aac" },
+      { id:"folkfwd", name:"Folk Forward", streamUrl:"https://ice2.somafm.com/folkfwd-128-aac" },
+      { id:"groovesalad", name:"Groove Salad", streamUrl:"https://ice2.somafm.com/groovesalad-128-aac" },
+      { id:"groovesalad2", name:"Groove Salad 2", streamUrl:"https://ice2.somafm.com/groovesalad2-128-aac" },
+      { id:"gsclassic", name:"Groove Salad Classic", streamUrl:"https://ice2.somafm.com/gsclassic-128-aac" },
+      { id:"reggae", name:"Heavyweight Reggae", streamUrl:"https://ice2.somafm.com/reggae-128-aac" },
+      { id:"illstreet", name:"Illinois Street Lounge", streamUrl:"https://ice2.somafm.com/illstreet-128-aac" },
+      { id:"insound", name:"The In-Sound", streamUrl:"https://ice2.somafm.com/insound-128-aac" },
+      { id:"indiepop", name:"Indie Pop Rocks!", streamUrl:"https://ice2.somafm.com/indiepop-128-aac" },
+      { id:"jollysoul", name:"Jolly Ol' Soul", streamUrl:"https://ice2.somafm.com/jollysoul-128-aac" },
+      { id:"seventies", name:"Left Coast 70s", streamUrl:"https://ice2.somafm.com/seventies-128-aac" },
+      { id:"lush", name:"Lush", streamUrl:"https://ice2.somafm.com/lush-128-aac" },
+      { id:"metal", name:"Metal Detector", streamUrl:"https://ice2.somafm.com/metal-128-aac" },
+      { id:"missioncontrol", name:"Mission Control", streamUrl:"https://ice2.somafm.com/missioncontrol-128-aac" },
+      { id:"n5md", name:"n5MD Radio", streamUrl:"https://ice2.somafm.com/n5md-128-aac" },
+      { id:"poptron", name:"PopTron", streamUrl:"https://ice2.somafm.com/poptron-128-aac" },
+      { id:"secretagent", name:"Secret Agent", streamUrl:"https://ice2.somafm.com/secretagent-128-aac" },
+      { id:"7soul", name:"Seven Inch Soul", streamUrl:"https://ice2.somafm.com/7soul-128-aac" },
+      { id:"sf1033", name:"SF 10-33", streamUrl:"https://ice2.somafm.com/sf1033-128-aac" },
+      { id:"sfinsf", name:"SF in SF", streamUrl:"https://ice2.somafm.com/sfinsf-128-aac" },
+      { id:"scanner", name:"SF Police Scanner", streamUrl:"https://ice2.somafm.com/scanner-128-aac" },
+      { id:"live", name:"SomaFM Live", streamUrl:"https://ice2.somafm.com/live-128-aac" },
+      { id:"specials", name:"SomaFM Specials", streamUrl:"https://ice2.somafm.com/specials-128-aac" },
+      { id:"sonicuniverse", name:"Sonic Universe", streamUrl:"https://ice2.somafm.com/sonicuniverse-128-aac" },
+      { id:"spacestation", name:"Space Station Soma", streamUrl:"https://ice2.somafm.com/spacestation-128-aac" },
+      { id:"suburbsofgoa", name:"Suburbs of Goa", streamUrl:"https://ice2.somafm.com/suburbsofgoa-128-aac" },
+      { id:"synphaera", name:"Synphaera Radio", streamUrl:"https://ice2.somafm.com/synphaera-128-aac" },
+      { id:"thistle", name:"ThistleRadio", streamUrl:"https://ice2.somafm.com/thistle-128-aac" },
+      { id:"tikitime", name:"Tiki Time", streamUrl:"https://ice2.somafm.com/tikitime-128-aac" },
+      { id:"thetrip", name:"The Trip", streamUrl:"https://ice2.somafm.com/thetrip-128-aac" },
+      { id:"u80s", name:"Underground 80s", streamUrl:"https://ice2.somafm.com/u80s-128-aac" },
+      { id:"vaporwaves", name:"Vaporwaves", streamUrl:"https://ice2.somafm.com/vaporwaves-128-aac" },
+      { id:"xmasinfrisko", name:"Xmas in Frisko", streamUrl:"https://ice2.somafm.com/xmasinfrisko-128-aac" }
     ];
 
     const ext = (id, name, genre, description, streamUrl, fallbackUrls = []) => ({
@@ -1313,6 +1346,8 @@
     // --- DATA FETCHING ---
     function normalizeExternalStations(list){
       if(!Array.isArray(list)) return null;
+      const reserved = new Set(EXTENDED_STATIONS.map(st => st.id));
+      if(list.some(st => reserved.has(st?.id))) return null;
       const clean = list
         .filter(st => st && typeof st.id === "string" && st.id && typeof st.name === "string" && st.name && typeof st.streamUrl === "string" && st.streamUrl.startsWith("https://"))
         .map(st => {
@@ -1365,7 +1400,7 @@
       }catch(e){}
       if(stations.length){
         stations = stations.filter(st => st.source === "somafm").concat(EXTRA_STATIONS);
-        if(appState === STATELIST) renderList({ focusCurrentStation: false });
+        refreshCatalogViews();
       }
       print(`External stations refreshed from ${escapeHtml(sourceLabel)} (${list.length}).`, "c-dim");
       return true;
@@ -1387,49 +1422,75 @@
       }
     }
 
-    async function loadStations(){      try{
+    function normalizeSomaChannels(channels){
+      // Allow seasonal rotation, but reject obviously truncated or duplicate catalogs.
+      if(!Array.isArray(channels) || channels.length < EXTENDED_STATIONS.length * 0.8) return null;
+      const ids = new Set(EXTRA_STATIONS.map(st => st.id));
+      const list = [];
+      for(const ch of channels){
+        const id = ch?.id;
+        const name = ch?.title ?? ch?.name;
+        if(typeof id !== "string" || !/^[a-z0-9_-]+$/i.test(id) || ids.has(id)) return null;
+        if(typeof name !== "string" || !name.trim()) return null;
+        ids.add(id);
+        list.push({
+          id, name: name.trim(), source: "somafm",
+          description: typeof ch.description === "string" ? ch.description : "",
+          genre: typeof ch.genre === "string" ? ch.genre : "",
+          streamUrl: getSomaUrlLadder({ id })[0]
+        });
+      }
+      return list.sort((a,b) => a.name.localeCompare(b.name));
+    }
+
+    function loadStations(){
+      let cached;
+      try{
+        cached = normalizeSomaChannels(JSON.parse(localStorage.getItem(SOMA_CACHE_KEY)));
+      }catch(e){}
+      if(cached) return cached.concat(EXTRA_STATIONS);
+      return EXTENDED_STATIONS.map(st => ({
+        ...st, source: "somafm",
+        streamUrl: IS_ANDROID_APP ? getSomaUrlLadder(st)[0] : st.streamUrl
+      })).sort((a,b) => a.name.localeCompare(b.name)).concat(EXTRA_STATIONS);
+    }
+
+    async function refreshSomaChannels(){
+      const previous = stations.filter(st => st.source === "somafm");
+      let pendingRemoval;
+      for(const url of SOMA_CHANNELS_URLS){
         const controller = new AbortController();
-        const id = setTimeout(() => controller.abort(), 3000); 
-        
-        const r = await fetch(SOMA_CHANNELS_API, { signal: controller.signal });
-        clearTimeout(id);
-        
-        const d = await r.json();
-        const loaded = d.channels.map(ch => ({
-          id: ch.id,
-          name: ch.title,
-          description: ch.description || "",
-          genre: ch.genre || "",
-          source: "somafm",
-          streamUrl: getBestStream(ch.playlists)
-        })).sort((a,b)=>a.name.localeCompare(b.name));
-        
-        if(loaded.length > 0) return loaded.concat(EXTRA_STATIONS);
-        throw new Error("No data");
-      }catch(e){
-        return EXTENDED_STATIONS
-          .map(st => ({ ...st, source:"somafm", streamUrl: IS_ANDROID_APP ? st.streamUrl.replace("-128-aac", "-128-mp3") : st.streamUrl }))
-          .sort((a,b)=>a.name.localeCompare(b.name))
-          .concat(EXTRA_STATIONS);
+        const timeout = setTimeout(() => controller.abort(), 10000);
+        try{
+          const response = await fetch(url, { signal: controller.signal });
+          if(!response.ok) continue;
+          const list = normalizeSomaChannels((await response.json()).channels);
+          if(!list) continue;
+          // A removal (including a seasonal one) needs agreement from both official endpoints.
+          const ids = new Set(list.map(st => st.id));
+          if(previous.some(st => !ids.has(st.id))){
+            const signature = [...ids].sort().join(",");
+            if(signature !== pendingRemoval){
+              pendingRemoval = signature;
+              continue;
+            }
+          }
+          try{ localStorage.setItem(SOMA_CACHE_KEY, JSON.stringify(list)); }catch(e){}
+          stations = list.concat(EXTRA_STATIONS);
+          if(list.length !== previous.length || list.some((st,i) => st.id !== previous[i].id || st.name !== previous[i].name)){
+            refreshCatalogViews();
+          }
+          return;
+        }catch(e){
+          if(debugMode) print(`SomaFM catalog: ${escapeHtml(e.name)}`, "c-dim");
+        }finally{
+          clearTimeout(timeout);
+        }
       }
     }
 
-    function getBestStream(pls){
-      if(!Array.isArray(pls)) return "";
-      const p = IS_ANDROID_APP
-        ? (pls.find(x => x.format === "mp3") || pls[0])
-        : (pls.find(x => x.url?.includes("128-aac")) || pls[0]);
-      return p?.url || "";
-    }
-
-    function renderList(options={}){
-      const { focusCurrentStation = true, scrollBottom = false } = options;
-      appState = STATELIST;
-      updatePathDisplay();
-      
-      print(`<span class="c-path">frequencies@somafm</span>: listing available uplinks...`, "c-path");
-      
-      let html = `<div class="stations-grid">`;
+    function stationListHtml(){
+      let html = `<div class="line c-path">frequencies@somafm: listing available uplinks...</div><div class="stations-grid">`;
       stations.forEach((st, i) => {
         if(st.source === "external") return;
         const num = (i+1).toString().padStart(2,"0");
@@ -1437,13 +1498,11 @@
         html += `<div class="station-item clickable${activeClass}" data-station-id="${escapeAttr(st.id)}" onclick="uiExec('${i+1}')"><span class="c-dim">${num}</span> ${escapeHtml(st.name)}</div>`;
       });
       html += `</div>`;
-      print(html);
-
       const externalStations = stations
         .map((st, i) => ({ st, i }))
         .filter(item => item.st.source === "external");
       if(externalStations.length){
-        print(`<span class="c-path">external@radio</span>: listing extra uplinks...`, "c-path");
+        html += `<div class="line c-path">external@radio: listing extra uplinks...</div>`;
         let curGroup = null;
         let extraHtml = "";
         externalStations.forEach(({ st, i }) => {
@@ -1458,8 +1517,36 @@
           extraHtml += `<div class="station-item clickable${activeClass}" data-station-id="${escapeAttr(st.id)}" onclick="uiExec('${i+1}')"><span class="c-dim">${num}</span> ${escapeHtml(st.name)}</div>`;
         });
         if(extraHtml) extraHtml += `</div>`;
-        print(extraHtml);
+        html += extraHtml;
       }
+      return html;
+    }
+
+    function catalogSummary(){
+      const count = stations.length - EXTRA_STATIONS.length;
+      return `Loaded ${stations.length} channels: ${count} SomaFM + ${EXTRA_STATIONS.length} external.`;
+    }
+
+    function refreshCatalogViews(){
+      const summary = document.getElementById("channel-count");
+      if(summary) summary.textContent = catalogSummary();
+      const focused = document.querySelector(".station-item.tv-focus");
+      const group = focused?.closest(".station-list");
+      const markup = stationListHtml();
+      // Update existing terminal listings in place so their numeric shortcuts stay correct.
+      document.querySelectorAll(".station-list").forEach(el => { el.innerHTML = markup; });
+      if(group){
+        const item = [...group.querySelectorAll(".station-item")].find(el => el.dataset.stationId === focused.dataset.stationId);
+        item?.classList.add("tv-focus");
+      }
+      if(tvFocusIndex >= 0) tvFocusIndex = getTvFocusables().findIndex(el => el.classList.contains("tv-focus"));
+    }
+
+    function renderList(options={}){
+      const { focusCurrentStation = true, scrollBottom = false } = options;
+      appState = STATELIST;
+      updatePathDisplay();
+      print(stationListHtml(), "station-list");
       refreshStationHighlight();
       updateStatus();
       requestAnimationFrame(() => {
@@ -1898,12 +1985,12 @@
     }
 
     // --- INIT ---
-    window.onload = async () => {
+    window.onload = () => {
       if("scrollRestoration" in history) history.scrollRestoration = "manual";
       autoScrollOutput = false;
       restoreStationsCache();
-      stations = await loadStations();
-      print(`Loaded ${stations.length} channels.`);
+      stations = loadStations();
+      print(`<span id="channel-count">${catalogSummary()}</span>`);
       renderList();
       printLastStationHint();
       updateVolumeUi();
@@ -1918,6 +2005,7 @@
         autoScrollOutput = true;
       });
       focusCommandInput();
+      refreshSomaChannels();
       refreshStationsFromRemote();
     };
 

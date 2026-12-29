@@ -8,7 +8,7 @@ const vm = require("node:vm");
 const html = fs.readFileSync(path.join(__dirname, "../index.html"), "utf8");
 const player = new vm.Script(html.match(/<script>([\s\S]*?)<\/script>/)[1]);
 
-function setup() {
+function setup(overrides = {}) {
   let now = 0;
   const timers = new Map();
   const requests = [];
@@ -25,9 +25,10 @@ function setup() {
   const document = new EventTarget();
   document.getElementById = id => id === "audio-player" ? audio : new EventTarget();
   const context = vm.createContext({
-    window: { location: { search: "" } }, URLSearchParams, navigator: {}, document, performance: { now: () => now },
+    window: { location: { search: "" } }, URLSearchParams, AbortController, navigator: {}, document, performance: { now: () => now },
     setTimeout(fn, delay) { timers.set(fn, now + delay); return fn; },
     clearTimeout(fn) { timers.delete(fn); },
+    ...overrides,
   });
   player.runInContext(context);
   const run = code => vm.runInContext(code, context);
@@ -50,6 +51,44 @@ function setup() {
   }
   return { audio, requests, run, tick, emit: name => audio.dispatchEvent(new Event(name)) };
 }
+
+test("the full SomaFM snapshot is immediately usable when both API responses are incomplete", async () => {
+  let calls = 0;
+  const { run } = setup({
+    fetch: async () => {
+      calls++;
+      return { ok: true, json: async () => ({ channels: run("EXTENDED_STATIONS.slice(0,20)") }) };
+    },
+  });
+  run("stations = loadStations()");
+  const snapshot = run("stations");
+  assert.equal(snapshot.filter(s => s.source === "somafm").length, 51);
+  assert.equal(run("getStationById('dz2').name"), "Drone Zone 2");
+  assert.equal(calls, 0);
+  await run("refreshSomaChannels()");
+  assert.equal(calls, 2);
+  assert.equal(run("stations"), snapshot);
+});
+
+test("SomaFM mirror updates are cached without touching the current selection or external stations", async () => {
+  const storage = new Map();
+  const { run } = setup({
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    fetch: async url => {
+      if (url.includes("api.somafm.com")) throw new Error("offline");
+      return { ok: true, json: async () => ({
+        channels: [...run("EXTENDED_STATIONS"), { id: "new-radio", title: "New Radio" }],
+      }) };
+    },
+  });
+  run("stations = loadStations(); currentStation = stations.at(-1); let renders = 0; refreshCatalogViews = () => renders++");
+  const selected = run("currentStation");
+  await run("refreshSomaChannels()");
+  assert.equal(run("renders"), 1);
+  assert.equal(run("currentStation"), selected);
+  assert.equal(run("stations.at(-1)"), selected);
+  assert.equal(run("loadStations().find(st => st.id === 'new-radio').name"), "New Radio");
+});
 
 test("keep playing buffered data, reconnect once when the playback clock stops", async () => {
   const { audio, requests, run, tick, emit } = setup();
