@@ -652,6 +652,7 @@
     let reconnectTimer = null;
     let reconnectAttempts = 0;
     let lastReconnectMessageAt = 0;
+    let lastUnderrunAt = -Infinity;
     let debugMode = false;
     const audioDiagnostics = new URLSearchParams(window.location.search).get("diag") === "1";
     const audioHistory = [];
@@ -921,21 +922,41 @@
 
     function getSomaUrlLadder(st){
       if(!st || !st.id || st.source === "external") return [];
-      const id = st.id;
-      const mp3  = `https://ice2.somafm.com/${id}-128-mp3`;
-      const mp3h = `https://ice2.somafm.com/${id}-256-mp3`;
-      const aac  = `https://ice2.somafm.com/${id}-128-aac`;
-      const ice1 = `https://ice1.somafm.com/${id}-128-mp3`;
-      return IS_ANDROID_APP ? [mp3, mp3h, aac, ice1] : [aac, mp3];
+      // SomaFM publishes these mirrors in its PLS files. Try another host at
+      // full quality first, then the lower-bandwidth AAC feed on a third host.
+      const feed = (host, format) => `https://ice${host}.somafm.com/${st.id}-${format}`;
+      const primary = IS_ANDROID_APP ? "128-mp3" : "128-aac";
+      return [
+        feed(2, primary),
+        feed(4, primary),
+        feed(6, st.id === "reggae" ? "80-aac" : "64-aac"),
+        feed(5, IS_ANDROID_APP ? "128-aac" : "128-mp3")
+      ];
     }
 
-    function nextStreamUrl(st){
-      if(st && st.source === "external"){
-        const ladder = [st.streamUrl, ...(st.fallbackUrls || [])];
-        return ladder.find(u => !triedStreamUrls.includes(u)) || "";
+    function nextStreamUrl(st, changeFormat = false){
+      const external = st.source === "external";
+      const ladder = external ? [st.streamUrl, ...(st.fallbackUrls || [])] : getSomaUrlLadder(st);
+      const remaining = ladder.filter(url => !triedStreamUrls.includes(url));
+      if(changeFormat && !external){
+        const other = remaining.find(url => url.endsWith("-aac") !== currentStreamUrl.endsWith("-aac"));
+        if(other) return other;
       }
-      const ladder = getSomaUrlLadder(st);
-      return ladder.find(u => !triedStreamUrls.includes(u)) || "";
+      return remaining[0] || "";
+    }
+
+    function preconnectSomaBackup(){
+      if(currentStation.source !== "somafm" || navigator.connection?.saveData || playAttempt.preconnect) return;
+      const next = nextStreamUrl(currentStation) || triedStreamUrls[0];
+      if(!next || next === currentStreamUrl) return;
+      // Start the mirror's handshake while the original stream can still recover.
+      // Only an origin hint: no second audio download or change to the player.
+      const link = document.createElement("link");
+      link.rel = "preconnect";
+      link.crossOrigin = "anonymous";
+      link.href = new URL(next).origin;
+      document.head.appendChild(link);
+      playAttempt.preconnect = link;
     }
 
     function supportsNowPlaying(st){
@@ -1003,11 +1024,17 @@
       // Keep a short in-memory history even when the browser drops the diagnostic query string.
       if(!hasActivePlayback()) return;
       const level = visDataArray ? Math.max(...visDataArray) : 0;
+      const now = performance.now();
+      const id = /^[a-z0-9_-]+$/i.test(currentStation.id) ? currentStation.id : "station";
+      const mirror = currentStreamUrl.match(/^https:\/\/(ice\d+)\.somafm\.com\//)?.[1];
+      const feed = mirror || `feed${triedStreamUrls.length}`;
       audioHistory.push([
-        (performance.now()/1000).toFixed(1), eventName, visibleStreamState(),
+        (now/1000).toFixed(1), eventName, visibleStreamState(),
         audioPlayer.currentTime.toFixed(2), bufferedSeconds().toFixed(2),
         audioPlayer.readyState, audioPlayer.networkState, audioCtx?.state,
-        audioCtx?.currentTime.toFixed(2), level
+        audioCtx?.currentTime.toFixed(2), level,
+        playAttempt ? ((now - playAttempt.dataAt)/1000).toFixed(1) : "-",
+        `${id}@${feed}/${currentStreamInfo}`
       ].join(" "));
       if(audioHistory.length > 40) audioHistory.shift();
     }
@@ -1213,7 +1240,7 @@
     async function copyAudioLog(){
       recordAudioSample("tap");
       if(!audioHistory.length) return showCopyResult("PLAY FIRST");
-      const header = "sec event state media buffer ready net context clock level";
+      const header = "sec event state media buffer ready net context clock level sinceProgress station@feed/format";
       const text = [header, ...audioHistory].join("\n");
       if(await copyToClip(text)) return showCopyResult("COPIED");
       const field = logDialog.querySelector("textarea");
@@ -1642,6 +1669,7 @@
       userPausedPlayback = false;
       reconnectAttempts = 0;
       lastReconnectMessageAt = 0;
+      lastUnderrunAt = -Infinity;
       audioHistory.length = 0;
       setLastStationId(st.id);
       updatePathDisplay();
@@ -1705,11 +1733,12 @@
           return;
         }
         logAudioDebug(`play failed: ${err.name}`);
-        retryStream("connection failed", { alternate: true });
+        retryStream("connection failed", { alternate: true, changeFormat: err.name === "NotSupportedError" });
       });
     }
 
     function cancelPlaybackAttempt(){
+      playAttempt?.preconnect?.remove();
       playAttempt = null;
       clearPauseRecoveryTimer();
       clearReconnectTimer();
@@ -1775,14 +1804,14 @@
       print(`Signal retry: ${reason}. Reopening stream...`, "c-dim");
     }
 
-    function retryStream(reason, { immediate = false, alternate = false } = {}){
+    function retryStream(reason, { immediate = false, alternate = false, changeFormat = false } = {}){
       if(!playAttempt || !hasActivePlayback() || userPausedPlayback) return;
+      logAudioDebug(`retry: ${reason}`);
       cancelPlaybackAttempt();
-      const next = alternate ? nextStreamUrl(currentStation) : "";
+      const next = alternate ? nextStreamUrl(currentStation, changeFormat) : "";
       const wait = immediate || next ? 0 : Math.min(10000, 800 + reconnectAttempts * 1800);
       reconnectAttempts++;
       setStreamState("BUFFERING");
-      logAudioDebug(`retry: ${reason}`);
       printReconnectNotice(reason);
       reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
@@ -1824,9 +1853,15 @@
       if(attempt.started && idle >= 1500 && streamState === "ONLINE"){
         setStreamState(audioPlayer.readyState < 3 ? "BUFFERING" : "AUDIO HOLD");
       }
-      // HLS needs time to fetch the playlist and several segments.
-      const timeout = (attempt.started ? STALL_MS : CONNECT_MS) * (currentStreamInfo === "HLS" ? 2 : 1);
-      if(idle < timeout) return;
+      const isHls = currentStreamInfo === "HLS";
+      const empty = attempt.started && audioPlayer.readyState < 3 && bufferedSeconds() < 0.1;
+      // 'stalled' alone only reports a quiet network. Also require an empty
+      // player, a stopped clock and no fresh data before taking the fast path.
+      const confirmed = !isHls && empty && attempt.waiting && attempt.stalled &&
+        idle >= 800 && now - attempt.dataAt >= 2000;
+      const fastRetry = confirmed && (now - lastUnderrunAt < 60000 || !!nextStreamUrl(currentStation));
+      const timeout = (attempt.started ? STALL_MS : CONNECT_MS) * (isHls ? 2 : 1);
+      if(!fastRetry && idle < timeout) return;
       if(attempt.started && audioPlayer.readyState >= 3 && !attempt.nudged){
         attempt.nudged = true;
         attempt.progressAt = now;
@@ -1836,9 +1871,10 @@
         return;
       }
       // A slow connection can still be refilling the buffer. Give it a bounded grace period.
-      if(now - attempt.dataAt < timeout && idle < timeout * 3) return;
+      if(!fastRetry && now - attempt.dataAt < timeout && idle < timeout * 3) return;
+      if(empty) lastUnderrunAt = now;
       retryStream(attempt.started ? "playback stalled" : "connection timeout", {
-        immediate: true, alternate: !attempt.started
+        immediate: true, alternate: !attempt.started || empty
       });
     }
 
@@ -2064,19 +2100,29 @@
     document.addEventListener("visibilitychange", wakeActiveOutput);
     document.addEventListener("pointerdown", wakeActiveOutput, { passive: true });
     audioPlayer.addEventListener("progress", () => {
-      if(playAttempt) playAttempt.dataAt = performance.now();
+      if(!playAttempt) return;
+      playAttempt.dataAt = performance.now();
+      playAttempt.stalled = false;
     });
     audioPlayer.addEventListener("timeupdate", notePlaybackProgress);
     audioPlayer.addEventListener("waiting", () => {
       logAudioDebug("waiting");
       if(playAttempt?.started && !audioPlayer.paused){
+        notePlaybackProgress();
+        playAttempt.waiting = true;
         setStreamState("BUFFERING");
+        if(!outputSuspended() && audioPlayer.readyState < 3) preconnectSomaBackup();
         if(sampleIcyTitles) icyMetadataController?.abort();
       }
     });
     audioPlayer.addEventListener("stalled", () => {
       logAudioDebug("stalled");
-      if(playAttempt?.started && !audioPlayer.paused && audioPlayer.readyState < 3) setStreamState("BUFFERING");
+      if(!playAttempt?.started || audioPlayer.paused) return;
+      playAttempt.stalled = true;
+      if(audioPlayer.readyState < 3){
+        setStreamState("BUFFERING");
+        checkPlaybackProgress();
+      }
     });
     audioPlayer.addEventListener("playing", () => {
       logAudioDebug("playing");
@@ -2084,6 +2130,10 @@
       clearPauseRecoveryTimer();
       resumeAudioOutput();
       setStreamState("ONLINE");
+      playAttempt.preconnect?.remove();
+      playAttempt.preconnect = null;
+      playAttempt.waiting = false;
+      playAttempt.stalled = false;
       playAttempt.progressAt = performance.now();
       if(playAttempt.started) return;
       playAttempt.started = true;
@@ -2109,11 +2159,11 @@
     audioPlayer.addEventListener("error", () => {
       logAudioDebug("error");
       const code = audioPlayer.error?.code;
-      if(code) retryStream(`media error ${code}`, { alternate: true });
+      if(code) retryStream(`media error ${code}`, { alternate: true, changeFormat: code === 3 || code === 4 });
     });
     audioPlayer.addEventListener("ended", () => {
       logAudioDebug("ended");
-      if(audioPlayer.ended) retryStream("stream ended", { immediate: true });
+      if(audioPlayer.ended) retryStream("stream ended", { immediate: true, alternate: true });
     });
 
     document.addEventListener("keydown", (e) => {

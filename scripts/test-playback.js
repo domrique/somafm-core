@@ -24,8 +24,11 @@ function setup(overrides = {}) {
   });
   const document = new EventTarget();
   document.getElementById = id => id === "audio-player" ? audio : new EventTarget();
+  const links = new Set();
+  document.head = { appendChild: link => links.add(link) };
+  document.createElement = tag => ({ tag, remove() { links.delete(this); } });
   const context = vm.createContext({
-    window: { location: { search: "" } }, URLSearchParams, AbortController, navigator: {}, document, performance: { now: () => now },
+    window: { location: { search: "" } }, URL, URLSearchParams, AbortController, navigator: {}, document, performance: { now: () => now },
     setTimeout(fn, delay) { timers.set(fn, now + delay); return fn; },
     clearTimeout(fn) { timers.delete(fn); },
     ...overrides,
@@ -35,7 +38,7 @@ function setup(overrides = {}) {
   run(`
     audioCtx = { state: "running", currentTime: 0 };
     updatePathDisplay = refreshStationHighlight = updateStatus = print = clearTvFocus =
-      startIcyMetadata = stopMetadata = drawVisualizer = () => {};
+      startPolling = startIcyMetadata = stopMetadata = drawVisualizer = () => {};
     stations = ["first", "second"].map(id => ({
       id, name: id, source: "external", streamUrl: "https://test.invalid/" + id
     }));
@@ -49,7 +52,7 @@ function setup(overrides = {}) {
       fn();
     }
   }
-  return { audio, requests, run, tick, emit: name => audio.dispatchEvent(new Event(name)) };
+  return { audio, requests, links, run, tick, emit: name => audio.dispatchEvent(new Event(name)) };
 }
 
 test("COPY LOG on the ordinary page copies only recent diagnostics and leaves playback alone", async () => {
@@ -132,6 +135,129 @@ test("keep playing buffered data, reconnect once when the playback clock stops",
   audio.currentTime = 1;
   tick(1000);
   assert.equal(run("streamState"), "ONLINE");
+});
+
+test("repeated empty-buffer stalls rotate SomaFM servers, then lower the bitrate", async () => {
+  const { audio, requests, links, run, tick, emit } = setup();
+  await run("stations = loadStations(); playStation(findStationIndexById('doomed'))");
+  assert.match(requests[0].url, /ice2\.somafm\.com\/doomed-128-aac/);
+  for (const [i, position, gap, backup] of [
+    [1, 12.29, 1100, /ice4\.somafm\.com\/doomed-128-aac/],
+    [2, 12.29, 1300, /ice6\.somafm\.com\/doomed-64-aac/],
+    [3, 18.43, 1000, /ice5\.somafm\.com\/doomed-128-mp3/],
+    [4, 32.76, 1100, /ice2\.somafm\.com\/doomed-128-aac/],
+  ]) {
+    audio.currentTime = 0;
+    audio.readyState = 4;
+    emit("playing");
+    audio.currentTime = position - 2.25;
+    tick(Math.round((position - 2.25) * 1000));
+    emit("progress");
+    audio.currentTime = position;
+    audio.readyState = 2;
+    tick(2250);
+    emit("waiting");
+    assert.equal(links.size, 1);
+    const [hint] = links;
+    tick(gap);
+    assert.equal(requests.length, i);
+    emit("stalled");
+    tick(0);
+    assert.equal(requests.length, i + 1);
+    assert.match(requests[i].url, backup);
+    assert.equal(hint.rel, "preconnect");
+    assert.equal(hint.crossOrigin, "anonymous");
+    assert.equal(hint.href, new URL(requests[i].url).origin);
+    assert.equal(links.size, 0);
+    assert.equal(run("currentStation.id"), "doomed");
+  }
+  assert.match(run("audioHistory.join('\\n')"), /doomed@ice6\/AAC64/);
+  assert.doesNotMatch(run("audioHistory.join('\\n')"), /https?:|somafm\.com/);
+  assert.equal(run("triedStreamUrls.length"), 1);
+});
+
+test("short SomaFM interruptions keep the existing stream and clear the connection hint", async () => {
+  const { audio, requests, links, run, tick, emit } = setup();
+  await run("stations = loadStations(); playStation(findStationIndexById('dz2'))");
+  emit("playing");
+  audio.currentTime = 12.29;
+  audio.readyState = 2;
+  emit("waiting");
+  emit("waiting");
+  assert.equal(links.size, 1);
+  tick(500);
+  emit("progress");
+  audio.readyState = 4;
+  emit("playing");
+  assert.equal(links.size, 0);
+  audio.currentTime++;
+  tick(1000);
+  assert.equal(requests.length, 1);
+  assert.equal(run("streamState"), "ONLINE");
+  run("navigator.connection = { saveData: true }");
+  audio.readyState = 2;
+  emit("waiting");
+  assert.equal(links.size, 0);
+});
+
+test("a format error selects a different codec and host", async () => {
+  const { audio, requests, run, tick, emit } = setup();
+  await run("stations = loadStations(); playStation(findStationIndexById('dz2'))");
+  audio.error = { code: 4 };
+  emit("error");
+  tick(0);
+  assert.match(requests[1].url, /ice5\.somafm\.com\/dz2-128-mp3/);
+  assert.match(run("getSomaUrlLadder({id:'reggae'})[2]"), /reggae-80-aac$/);
+});
+
+test("external backups wait for a genuine underrun and ignore stale stall signals", async () => {
+  const { audio, requests, run, tick, emit } = setup();
+  await run('stations[0].fallbackUrls = ["https://backup.invalid/live"]; playStation(0)');
+  emit("playing");
+  audio.currentTime = 10;
+  tick(10000);
+  emit("stalled");
+  emit("progress");
+  audio.readyState = 2;
+  emit("waiting");
+  tick(2200);
+  assert.equal(requests.length, 1);
+  emit("stalled");
+  tick(0);
+  assert.equal(requests[1].url, "https://backup.invalid/live");
+});
+
+test("a single feed gets a grace period once, then recovers faster on repeated stalls", async () => {
+  const { audio, requests, run, tick, emit } = setup();
+  await run("playStation(0)");
+  for (let i = 0; i < 2; i++) {
+    audio.currentTime = 0;
+    audio.readyState = 4;
+    emit("playing");
+    audio.currentTime = 8;
+    tick(8000);
+    audio.readyState = 2;
+    emit("waiting");
+    tick(1100);
+    emit("stalled");
+    tick(0);
+    if (i === 0) {
+      assert.equal(requests.length, 1);
+      tick(2900);
+    }
+    assert.equal(requests.length, i + 2);
+    assert.equal(requests.at(-1).url, requests[0].url);
+  }
+});
+
+test("a live stream ending cleanly moves to the backup", async () => {
+  const { audio, requests, run, tick, emit } = setup();
+  await run('stations[0].fallbackUrls = ["https://backup.invalid/live"]; playStation(0)');
+  emit("playing");
+  audio.ended = true;
+  emit("ended");
+  tick(0);
+  assert.equal(requests[1].url, "https://backup.invalid/live");
 });
 
 test("a suspended audio output never discards the connected station or buffer", async () => {
