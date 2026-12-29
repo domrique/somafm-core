@@ -649,12 +649,18 @@
     let playAttempt = null;
     const STALL_MS = 4000;
     const CONNECT_MS = 8000;
+    const RADIO_RESERVE_SECONDS = 8;
+    const RADIO_REFILL_SECONDS = 5;
     let reconnectTimer = null;
     let reconnectAttempts = 0;
     let lastReconnectMessageAt = 0;
     let lastUnderrunAt = -Infinity;
     let debugMode = false;
     const audioDiagnostics = new URLSearchParams(window.location.search).get("diag") === "1";
+    const bufferSetting = new URLSearchParams(window.location.search).get("buffer");
+    const mobileBrowser = /Android/i.test(navigator.userAgent) && !window.Capacitor?.isNativePlatform?.();
+    let preferBuffer = bufferSetting === "1";
+    let bufferFailed = false;
     const audioHistory = [];
     let hls = null;
     let nowPlayingTimer = null;
@@ -999,7 +1005,8 @@
     function updateTelemetry(){
       const stateText = visibleStreamState();
       if(audioDiagnostics){
-        telemetryText.innerText = `${stateText} | T${audioPlayer.currentTime.toFixed(1)} B${bufferedSeconds().toFixed(1)}`;
+        const mode = playAttempt?.radio ? " MSE" : "";
+        telemetryText.innerText = `${stateText} | T${audioPlayer.currentTime.toFixed(1)} B${bufferedSeconds().toFixed(1)}${mode}`;
         return;
       }
       const volumeText = isMuted ? "MUTE" : `VOL ${Math.round(volume * 100)}`;
@@ -1034,7 +1041,7 @@
         audioPlayer.readyState, audioPlayer.networkState, audioCtx?.state,
         audioCtx?.currentTime.toFixed(2), level,
         playAttempt ? ((now - playAttempt.dataAt)/1000).toFixed(1) : "-",
-        `${id}@${feed}/${currentStreamInfo}`
+        `${id}@${feed}/${currentStreamInfo}${playAttempt?.radio ? "+MSE" : ""}`
       ].join(" "));
       if(audioHistory.length > 40) audioHistory.shift();
     }
@@ -1365,7 +1372,8 @@
         if(userPausedPlayback) {
           userPausedPlayback = false;
           resumeAudioOutput();
-          if(audioPlayer.error || audioPlayer.ended || audioPlayer.readyState < 3) openStream();
+          const stoppedBuffer = !hls && audioPlayer.src.startsWith("blob:");
+          if(stoppedBuffer || audioPlayer.error || audioPlayer.ended || audioPlayer.readyState < 3) openStream();
           else requestPlayback();
         } else {
           userPausedPlayback = true;
@@ -1670,6 +1678,7 @@
       reconnectAttempts = 0;
       lastReconnectMessageAt = 0;
       lastUnderrunAt = -Infinity;
+      bufferFailed = false;
       audioHistory.length = 0;
       setLastStationId(st.id);
       updatePathDisplay();
@@ -1693,12 +1702,213 @@
       openStream();
     }
 
+    // A native live <audio> stream can run out after only ~2 seconds of jitter.
+    // Keep a longer queue for single-feed radio. The same audio element still
+    // feeds Web Audio; only the network reader changes during a refill.
+    function canBufferRadio(){
+      if(!preferBuffer || bufferFailed || currentStation.source !== "external" ||
+          currentStation.fallbackUrls?.length || !currentStreamUrl.startsWith("https://") ||
+          currentStreamInfo === "HLS" || !window.MediaSource?.isTypeSupported ||
+          !window.ReadableStream || window.Capacitor?.isNativePlatform?.()) return false;
+      if(currentStreamInfo.startsWith("AAC")) return MediaSource.isTypeSupported("audio/aac");
+      if(currentStreamInfo.startsWith("MP3")) return MediaSource.isTypeSupported("audio/mpeg");
+      return MediaSource.isTypeSupported("audio/mpeg") || MediaSource.isTypeSupported("audio/aac");
+    }
+
+    class RadioBuffer {
+      constructor(url){
+        this.url = url;
+        this.media = new MediaSource();
+        this.src = URL.createObjectURL(this.media);
+        this.media.addEventListener("sourceopen", () => this.connect(), { once:true });
+        this.pending = [];
+        this.bytes = 0;
+        this.failures = 0;
+        this.openedAt = performance.now();
+      }
+
+      stop(){
+        this.closed = true;
+        this.controller?.abort();
+        this.reader = null;
+        this.pending = [];
+        URL.revokeObjectURL(this.src);
+      }
+
+      fallback(){
+        if(playAttempt?.radio !== this) return;
+        bufferFailed = true;
+        logAudioDebug("buffer-fallback");
+        openStream();
+      }
+
+      async connect(){
+        if(this.closed) return;
+        this.controller?.abort();
+        this.reader = null;
+        this.reading = false;
+        const controller = this.controller = new AbortController();
+        this.connectAt = performance.now();
+        this.received = 0;
+        if(this.queue){
+          logAudioDebug("refill");
+          icyMetadataController?.abort();
+        }
+        try{
+          const response = await fetch(this.url, {
+            mode:"cors", credentials:"omit", cache:"no-store", referrerPolicy:"no-referrer",
+            signal:controller.signal
+          });
+          if(controller.signal.aborted) return;
+          if(!response.ok || !response.body || !response.url.startsWith("https://")) return this.disconnected();
+          const type = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+          const mime = type === "audio/mpeg" || type === "audio/mp3" ? "audio/mpeg" :
+            type === "audio/aac" || type === "audio/aacp" ? "audio/aac" : "";
+          if(!mime || !MediaSource.isTypeSupported(mime)) return this.fallback();
+          if(!this.queue){
+            this.mime = mime;
+            this.queue = this.media.addSourceBuffer(mime);
+            this.queue.mode = "sequence";
+            this.queue.addEventListener("updateend", () => this.pump());
+            this.queue.addEventListener("error", () => this.fallback());
+            // Hold the initial burst before the first append so play() can
+            // still be called synchronously from the user's tap.
+            const rate = Number(response.headers.get("icy-br")) || (mime === "audio/mpeg" ? 128 : 64);
+            this.target = Math.max(32, Math.min(320, rate)) * 125 * RADIO_RESERVE_SECONDS;
+          } else {
+            if(this.mime !== mime) return this.fallback();
+            // Discard the partial frame from the old socket, keeping queued audio.
+            this.queue.abort();
+            const ranges = this.queue.buffered;
+            if(ranges.length) this.queue.timestampOffset = ranges.end(ranges.length - 1);
+          }
+          this.reader = response.body.getReader();
+          this.pump();
+        }catch(e){
+          if(!controller.signal.aborted) this.disconnected();
+        }
+      }
+
+      async pump(){
+        const reader = this.reader;
+        if(!reader || this.reading || this.queue.updating) return;
+        try{
+          if(this.deferred){
+            this.queue.appendBuffer(this.deferred);
+            this.deferred = null;
+            return;
+          }
+          const ranges = this.queue.buffered;
+          if(ranges.length && audioPlayer.currentTime - ranges.start(0) > 25){
+            this.queue.remove(0, audioPlayer.currentTime - 8);
+            return;
+          }
+          if(bufferedSeconds() > 30) return;
+          this.reading = true;
+          const chunk = await reader.read();
+          if(this.reader !== reader) return;
+          this.reading = false;
+          if(chunk.done) return this.disconnected();
+          const now = performance.now();
+          playAttempt.dataAt = now;
+          this.received += chunk.value.length;
+          if(this.received >= this.target / 4) this.failures = 0;
+          this.connectAt = null;
+          if(this.primed){
+            // A partial prefill may have been submitted while read() was pending.
+            if(this.queue.updating) this.deferred = chunk.value;
+            else this.queue.appendBuffer(chunk.value);
+          } else {
+            if(!this.bytes) this.firstByteAt = now;
+            this.pending.push(chunk.value);
+            this.bytes += chunk.value.length;
+            if(this.bytes >= this.target || now - this.firstByteAt >= 6000) this.flush();
+            else this.pump();
+          }
+        }catch(e){
+          if(this.reader !== reader) return;
+          if(this.reading) this.disconnected();
+          else this.fallback();
+        }
+      }
+
+      flush(){
+        const data = new Uint8Array(this.bytes);
+        let offset = 0;
+        for(const chunk of this.pending){
+          data.set(chunk, offset);
+          offset += chunk.length;
+        }
+        this.pending = [];
+        this.primed = true;
+        this.queue.appendBuffer(data);
+      }
+
+      disconnected(){
+        this.controller?.abort();
+        this.reader = null;
+        this.connectAt = null;
+        if(!this.primed){
+          if(!this.bytes) return this.fallback();
+          try{ this.flush(); }catch(e){ return this.fallback(); }
+        }
+        // Keep playing the existing queue on EOF or a failed refill. Avoid
+        // spinning on short responses, especially error pages labelled audio.
+        if(this.received < this.target / 4) this.failures++;
+        this.retryAt = performance.now() + 750;
+        logAudioDebug("reader-closed");
+      }
+
+      check(now){
+        if(!playAttempt.started && now - this.openedAt > 16000) return this.fallback();
+        if(this.connectAt != null){
+          if(now - this.connectAt >= CONNECT_MS){
+            if(!this.queue && !this.retriedStart){
+              this.retriedStart = true;
+              this.openedAt = now;
+              logAudioDebug("retry: connection timeout");
+              this.connect();
+            } else this.disconnected();
+          }
+          return;
+        }
+        if(this.retryAt != null){
+          const ahead = bufferedSeconds();
+          if(this.failures >= 2){
+            if(ahead < 0.2) this.fallback();
+          } else if(now >= this.retryAt && ahead < RADIO_REFILL_SECONDS && !this.queue.updating){
+            this.retryAt = null;
+            this.connect();
+          }
+          return;
+        }
+        if(!this.reader || this.queue.updating) return;
+        const silentFor = now - playAttempt.dataAt;
+        if(!this.primed && this.bytes && silentFor >= 2000){
+          // Start with what we have and leave the socket open in case it recovers.
+          try{ this.flush(); }catch(e){ this.fallback(); }
+          return;
+        }
+        if(!this.reading) this.pump();
+        if(this.primed && bufferedSeconds() < RADIO_REFILL_SECONDS && silentFor >= 3000){
+          this.connect();
+        }
+      }
+    }
+
     function openStream(){
       cancelPlaybackAttempt();
       if(hls) { hls.destroy(); hls = null; }
       const url = currentStreamUrl;
       currentStreamInfo = parseStreamInfo(url);
-      if(url.includes(".m3u8") && window.Hls?.isSupported()){
+      let radio;
+      if(canBufferRadio()){
+        try{ radio = new RadioBuffer(url); }
+        catch(e){ bufferFailed = true; }
+      }
+      if(radio){
+        audioPlayer.src = radio.src;
+      } else if(url.includes(".m3u8") && window.Hls?.isSupported()){
         hls = new Hls();
         hls.loadSource(url);
         hls.attachMedia(audioPlayer);
@@ -1708,12 +1918,12 @@
       }
       audioPlayer.volume = volume;
       audioPlayer.muted = isMuted;
-      requestPlayback();
+      requestPlayback(radio);
     }
 
-    function requestPlayback(){
+    function requestPlayback(radio){
       const now = performance.now();
-      playAttempt = { started: false, position: audioPlayer.currentTime, progressAt: now, dataAt: now };
+      playAttempt = { radio, started: false, position: audioPlayer.currentTime, progressAt: now, dataAt: now };
       setStreamState("CONNECTING");
       playMedia(playAttempt);
       updateStatus();
@@ -1733,12 +1943,14 @@
           return;
         }
         logAudioDebug(`play failed: ${err.name}`);
+        if(attempt.radio) return attempt.radio.fallback();
         retryStream("connection failed", { alternate: true, changeFormat: err.name === "NotSupportedError" });
       });
     }
 
     function cancelPlaybackAttempt(){
       playAttempt?.preconnect?.remove();
+      playAttempt?.radio?.stop();
       playAttempt = null;
       clearPauseRecoveryTimer();
       clearReconnectTimer();
@@ -1850,6 +2062,10 @@
         return;
       }
       const idle = now - attempt.progressAt;
+      if(attempt.radio){
+        attempt.radio.check(now);
+        if(playAttempt !== attempt || !attempt.started || attempt.radio.connectAt != null || attempt.radio.retryAt != null) return;
+      }
       if(attempt.started && idle >= 1500 && streamState === "ONLINE"){
         setStreamState(audioPlayer.readyState < 3 ? "BUFFERING" : "AUDIO HOLD");
       }
@@ -1859,7 +2075,7 @@
       // player, a stopped clock and no fresh data before taking the fast path.
       const confirmed = !isHls && empty && attempt.waiting && attempt.stalled &&
         idle >= 800 && now - attempt.dataAt >= 2000;
-      const fastRetry = confirmed && (now - lastUnderrunAt < 60000 || !!nextStreamUrl(currentStation));
+      const fastRetry = confirmed && (mobileBrowser || now - lastUnderrunAt < 60000 || !!nextStreamUrl(currentStation));
       const timeout = (attempt.started ? STALL_MS : CONNECT_MS) * (isHls ? 2 : 1);
       if(!fastRetry && idle < timeout) return;
       if(attempt.started && audioPlayer.readyState >= 3 && !attempt.nudged){
@@ -1873,6 +2089,7 @@
       // A slow connection can still be refilling the buffer. Give it a bounded grace period.
       if(!fastRetry && now - attempt.dataAt < timeout && idle < timeout * 3) return;
       if(empty) lastUnderrunAt = now;
+      if(mobileBrowser && !isHls && (empty || !attempt.started) && bufferSetting !== "0") preferBuffer = true;
       retryStream(attempt.started ? "playback stalled" : "connection timeout", {
         immediate: true, alternate: !attempt.started || empty
       });
@@ -1905,7 +2122,8 @@
       icyMetadataTimer = setTimeout(() => {
         icyMetadataTimer = null;
         if(!playAttempt || currentStation !== st || currentStreamUrl !== url) return;
-        if(document.hidden || visibleStreamState() !== "ONLINE"){
+        if(document.hidden || visibleStreamState() !== "ONLINE" ||
+            (playAttempt.radio && (bufferedSeconds() < RADIO_REFILL_SECONDS || performance.now() - playAttempt.dataAt > 1000))){
           scheduleIcyTitle(st, url, 10000);
           return;
         }
@@ -1921,7 +2139,8 @@
       const controller = new AbortController();
       icyMetadataController = controller;
       // ICY uses a second copy of the stream. On phones read only the current title.
-      const deadline = sampleIcyTitles ? setTimeout(() => controller.abort(), 6000) : null;
+      const sample = sampleIcyTitles || !!playAttempt?.radio;
+      const deadline = sample ? setTimeout(() => controller.abort(), 6000) : null;
       let readable = false;
 
       try {
@@ -1964,7 +2183,7 @@
                 const title = parseIcyStreamTitle(meta);
                 if(title){
                   publishNowPlaying(title);
-                  if(sampleIcyTitles) return;
+                  if(sample) return;
                 }
                 bytesUntilMeta = metaint;
               }
@@ -1996,7 +2215,7 @@
         // A server without readable ICY headers may still send audio indefinitely.
         if(icyMetadataController === controller){
           stopIcyMetadata();
-          if(sampleIcyTitles && readable) scheduleIcyTitle(st, url, 30000);
+          if(sample && readable) scheduleIcyTitle(st, url, 30000);
         }
       }
     }
@@ -2100,7 +2319,7 @@
     document.addEventListener("visibilitychange", wakeActiveOutput);
     document.addEventListener("pointerdown", wakeActiveOutput, { passive: true });
     audioPlayer.addEventListener("progress", () => {
-      if(!playAttempt) return;
+      if(!playAttempt || playAttempt.radio) return;
       playAttempt.dataAt = performance.now();
       playAttempt.stalled = false;
     });
@@ -2146,7 +2365,7 @@
       startRadioKeepAlive();
       drawVisualizer();
       if(supportsNowPlaying(currentStation)) startPolling(currentStation.id);
-      else if(sampleIcyTitles && supportsIcyMetadata(currentStation, currentStreamUrl)) scheduleIcyTitle(currentStation, currentStreamUrl, 2500);
+      else if((sampleIcyTitles || playAttempt.radio) && supportsIcyMetadata(currentStation, currentStreamUrl)) scheduleIcyTitle(currentStation, currentStreamUrl, 2500);
       else startIcyMetadata(currentStation, currentStreamUrl);
       updateStatus();
     });
@@ -2159,6 +2378,7 @@
     audioPlayer.addEventListener("error", () => {
       logAudioDebug("error");
       const code = audioPlayer.error?.code;
+      if(code && playAttempt?.radio) return playAttempt.radio.fallback();
       if(code) retryStream(`media error ${code}`, { alternate: true, changeFormat: code === 3 || code === 4 });
     });
     audioPlayer.addEventListener("ended", () => {

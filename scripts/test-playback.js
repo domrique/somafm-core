@@ -55,6 +55,168 @@ function setup(overrides = {}) {
   return { audio, requests, links, run, tick, emit: name => audio.dispatchEvent(new Event(name)) };
 }
 
+// A synthetic byte reader and SourceBuffer. Advance the clock and deliver
+// updateend separately to exercise races with pause, stop and late responses.
+function setupBuffer(search = "?buffer=1") {
+  const feeds = [], revoked = [];
+  const queue = Object.assign(new EventTarget(), {
+    buffered: { length: 1, start: () => 0, end: () => queue.end },
+    end: 0, appends: [],
+    appendBuffer(chunk) {
+      assert.equal(this.updating, false);
+      this.updating = true;
+      this.appends.push(chunk.length);
+      this.end += chunk.length / 16000;
+    },
+    updating: false,
+    finish() { this.updating = false; this.dispatchEvent(new Event("updateend")); },
+    abort() {},
+  });
+  class MediaSource extends EventTarget {
+    static isTypeSupported(type) { return ["audio/mpeg", "audio/aac"].includes(type); }
+    addSourceBuffer(type) { queue.mime = type; return queue; }
+  }
+  class LocalURL extends URL {
+    static createObjectURL() { return "blob:local"; }
+    static revokeObjectURL(src) { revoked.push(src); }
+  }
+  const player = setup({
+    window: { location: { search }, MediaSource, ReadableStream }, MediaSource, URL: LocalURL,
+    navigator: { userAgent: "Android" },
+    fetch: (url, opts) => new Promise(resolve => {
+      let controller;
+      const body = new ReadableStream({ start(c) { controller = c; } });
+      feeds.push({
+        url, opts, controller,
+        respond(type = "audio/mpeg", ok = true) {
+          resolve({ url, ok, body, headers: new Headers({ "content-type": type, "icy-br": "128" }) });
+        },
+      });
+    }),
+  });
+  player.audio.buffered = queue.buffered;
+  const open = () => player.run("playAttempt.radio.media").dispatchEvent(new Event("sourceopen"));
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  return { ...player, open, settle, feeds, revoked, queue };
+}
+
+test("the first confirmed Android stall enables buffering across single-feed stations", async () => {
+  const { audio, run, emit, tick, requests } = setupBuffer("");
+  await run("playStation(0)");
+  assert.equal(requests[0].url, "https://test.invalid/first");
+  emit("playing");
+  audio.currentTime = 8.19;
+  tick(8200);
+  emit("progress");
+  audio.currentTime = 10.22;
+  audio.readyState = 2;
+  tick(1900);
+  emit("waiting");
+  tick(1300);
+  emit("stalled");
+  tick(0);
+  assert.equal(requests[1].url, "blob:local");
+  await run("playStation(1)");
+  assert.equal(requests[2].url, "blob:local");
+  await run('stations[0].fallbackUrls = ["https://backup.invalid/live"]; playStation(0)');
+  assert.equal(requests[3].url, "https://test.invalid/first");
+  await run('stations[1].streamUrl = "https://test.invalid/live.m3u8"; playStation(1)');
+  assert.equal(requests[4].url, "https://test.invalid/live.m3u8");
+});
+
+test("refill keeps queued audio, ignores the superseded socket and survives one HTTP error", async () => {
+  const { audio, run, emit, tick, requests, feeds, queue, open, settle, revoked } = setupBuffer();
+  await run("playStation(0)");
+  open();
+  assert.equal(feeds[0].opts.mode, "cors");
+  assert.equal(feeds[0].opts.credentials, "omit");
+  feeds[0].respond();
+  feeds[0].controller.enqueue(new Uint8Array(64000));
+  await settle();
+  assert.deepEqual(queue.appends, []);
+  feeds[0].controller.enqueue(new Uint8Array(64000));
+  await settle();
+  assert.deepEqual(queue.appends, [128000]);
+  queue.finish();
+  emit("playing");
+  audio.currentTime = 2;
+  tick(2000);
+  assert.equal(feeds.length, 1);
+  audio.currentTime = 3.5;
+  tick(1500);
+  assert.equal(feeds.length, 2);
+  assert.ok(feeds[0].opts.signal.aborted);
+  feeds[0].controller.enqueue(new Uint8Array(500));
+  feeds[1].respond("text/html", false);
+  await settle();
+  audio.currentTime = 4.5;
+  tick(1000);
+  assert.equal(feeds.length, 3);
+  feeds[2].respond();
+  feeds[2].controller.enqueue(new Uint8Array(80000));
+  await settle();
+  assert.equal(queue.timestampOffset, 8);
+  assert.deepEqual(queue.appends, [128000, 80000]);
+  assert.equal(run("streamState"), "ONLINE");
+  assert.equal(requests.length, 1);
+  queue.finish();
+  run("stopPlayback()");
+  assert.ok(feeds[2].opts.signal.aborted);
+  assert.deepEqual(revoked, ["blob:local"]);
+  tick(15000);
+  assert.equal(feeds.length, 3);
+});
+
+test("a partial AAC prefill is played even when the network stops sending", async () => {
+  const { run, tick, feeds, queue, open, settle } = setupBuffer();
+  await run("playStation(0)");
+  open();
+  feeds[0].respond("audio/aacp");
+  feeds[0].controller.enqueue(new Uint8Array(48000));
+  await settle();
+  tick(2300);
+  assert.equal(queue.mime, "audio/aac");
+  assert.deepEqual(queue.appends, [48000]);
+  assert.ok(!feeds[0].opts.signal.aborted);
+  feeds[0].controller.enqueue(new Uint8Array(12000));
+  await settle();
+  queue.finish();
+  assert.deepEqual(queue.appends, [48000, 12000]);
+  assert.equal(feeds.length, 1);
+});
+
+test("a timed-out first request gets one buffered retry before direct playback", async () => {
+  const { run, tick, requests, feeds, open } = setupBuffer();
+  await run("playStation(0)");
+  open();
+  tick(8600);
+  assert.equal(feeds.length, 2);
+  assert.ok(feeds[0].opts.signal.aborted);
+  assert.equal(requests.length, 1);
+  tick(8600);
+  assert.ok(feeds[1].opts.signal.aborted);
+  assert.equal(requests[1].url, "https://test.invalid/first");
+});
+
+test("unsupported content returns to strict direct playback and a late response cannot undo pause", async () => {
+  const { run, requests, feeds, open, settle, tick } = setupBuffer();
+  await run("playStation(0)");
+  open();
+  feeds[0].respond("audio/ogg");
+  await settle();
+  assert.equal(requests[1].url, "https://test.invalid/first");
+  assert.ok(feeds[0].opts.signal.aborted);
+  await run("playStation(1)");
+  open();
+  run('handleCommand("pause", false)');
+  feeds[1].respond();
+  await settle();
+  tick(30000);
+  assert.equal(run("streamState"), "PAUSED");
+  assert.ok(feeds[1].opts.signal.aborted);
+  assert.equal(requests.length, 3);
+});
+
 test("COPY LOG on the ordinary page copies only recent diagnostics and leaves playback alone", async () => {
   let copied;
   const { run, emit, tick, requests } = setup({
