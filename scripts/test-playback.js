@@ -13,7 +13,7 @@ function setup(overrides = {}) {
   const timers = new Map();
   const requests = [];
   const audio = Object.assign(new EventTarget(), {
-    currentTime: 0, paused: true, readyState: 3,
+    currentTime: 0, paused: true, readyState: 3, networkState: 2, buffered: { length: 0 },
     play() {
       this.paused = false;
       return new Promise((resolve, reject) => requests.push({ url: this.src, reject }));
@@ -33,7 +33,7 @@ function setup(overrides = {}) {
   player.runInContext(context);
   const run = code => vm.runInContext(code, context);
   run(`
-    audioCtx = { state: "running" };
+    audioCtx = { state: "running", currentTime: 0 };
     updatePathDisplay = refreshStationHighlight = updateStatus = print = clearTvFocus =
       startIcyMetadata = stopMetadata = drawVisualizer = () => {};
     stations = ["first", "second"].map(id => ({
@@ -51,6 +51,29 @@ function setup(overrides = {}) {
   }
   return { audio, requests, run, tick, emit: name => audio.dispatchEvent(new Event(name)) };
 }
+
+test("COPY LOG on the ordinary page copies only recent diagnostics and leaves playback alone", async () => {
+  let copied;
+  const { run, emit, tick, requests } = setup({
+    navigator: { clipboard: { writeText: async text => { copied = text; } } },
+  });
+  await run("copyAudioLog()");
+  assert.equal(copied, undefined);
+  assert.equal(run("copyLogButton.textContent"), "PLAY FIRST");
+  await run("playStation(0)");
+  emit("playing");
+  run('for(let i = 0; i < 50; i++) recordAudioSample("tick")');
+  emit("waiting");
+  await run("copyAudioLog()");
+  assert.equal(copied.split("\n").length, 41);
+  assert.match(copied, /waiting/);
+  assert.match(copied, /tap BUFFERING/);
+  assert.doesNotMatch(copied, /https?:|test\.invalid/);
+  assert.equal(run("copyLogButton.textContent"), "COPIED");
+  tick(3000);
+  assert.equal(run("copyLogButton.textContent"), "COPY LOG");
+  assert.equal(requests.length, 1);
+});
 
 test("the full SomaFM snapshot is immediately usable when both API responses are incomplete", async () => {
   let calls = 0;
