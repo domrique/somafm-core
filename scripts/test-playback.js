@@ -148,15 +148,21 @@ test("refill keeps queued audio, ignores the superseded socket and survives one 
   audio.currentTime = 3.5;
   tick(1500);
   assert.equal(feeds.length, 2);
-  assert.ok(feeds[0].opts.signal.aborted);
-  feeds[0].controller.enqueue(new Uint8Array(500));
+  assert.ok(!feeds[0].opts.signal.aborted);
   feeds[1].respond("text/html", false);
   await settle();
+  assert.ok(feeds[1].opts.signal.aborted);
+  assert.ok(!feeds[0].opts.signal.aborted);
   audio.currentTime = 4.5;
   tick(1000);
   assert.equal(feeds.length, 3);
   feeds[2].respond();
+  await settle();
+  assert.ok(!feeds[0].opts.signal.aborted);
   feeds[2].controller.enqueue(new Uint8Array(80000));
+  await settle();
+  assert.ok(feeds[0].opts.signal.aborted);
+  feeds[0].controller.enqueue(new Uint8Array(500));
   await settle();
   assert.equal(queue.timestampOffset, 8);
   assert.deepEqual(queue.appends, [128000, 80000]);
@@ -168,6 +174,84 @@ test("refill keeps queued audio, ignores the superseded socket and survives one 
   assert.deepEqual(revoked, ["blob:local"]);
   tick(15000);
   assert.equal(feeds.length, 3);
+});
+
+test("the Hirschmilch trace leaves time for a slow refill and accepts only one reader", async () => {
+  for (const winner of ["original", "refill", "stop"]) {
+    const { audio, run, tick, emit, open, feeds, queue, settle, requests } = setupBuffer("?buffer=1&diag=1");
+    await run("playStation(0)");
+    open();
+    feeds[0].respond();
+    const send = async (feed, bytes) => {
+      feeds[feed].controller.enqueue(new Uint8Array(bytes));
+      await settle();
+      queue.finish();
+    };
+    await send(0, 272000);
+    emit("playing");
+    audio.currentTime = 2.8;
+    tick(2800);
+    await send(0, 32000);
+    audio.currentTime = 7.8;
+    tick(5000);
+    assert.equal(feeds.length, 1);
+    await send(0, 80000);
+    audio.currentTime = 12.89;
+    tick(5100);
+    assert.equal(feeds.length, 1);
+    audio.currentTime = 13.87;
+    tick(1000);
+    assert.equal(feeds.length, 2);
+    assert.ok(run("bufferedSeconds()") > 10);
+    feeds[1].respond();
+    await settle();
+    audio.currentTime = 21.57;
+    tick(7700);
+    assert.equal(feeds.length, 2);
+    assert.ok(!feeds.some(f => f.opts.signal.aborted));
+    if (winner === "stop") {
+      run("stopPlayback()");
+      assert.ok(feeds.every(f => f.opts.signal.aborted));
+      feeds[1].controller.enqueue(new Uint8Array(500));
+      await settle();
+      assert.equal(queue.end, 24);
+      continue;
+    }
+    const first = winner === "original" ? 0 : 1;
+    await send(first, 160000);
+    assert.ok(feeds[1 - first].opts.signal.aborted);
+    assert.ok(!feeds[first].opts.signal.aborted);
+    feeds[1 - first].controller.enqueue(new Uint8Array(500));
+    await settle();
+    assert.equal(queue.end, 34);
+    assert.equal(requests.length, 1);
+    assert.equal(run("streamState"), "ONLINE");
+    assert.equal(queue.timestampOffset, first ? 24 : undefined);
+  }
+});
+
+test("a refill can finish after the old stream ends, without a second retry", async () => {
+  const { audio, run, tick, emit, open, feeds, queue, settle } = setupBuffer();
+  await run("playStation(0)");
+  open();
+  feeds[0].respond();
+  feeds[0].controller.enqueue(new Uint8Array(256000));
+  await settle();
+  queue.finish();
+  emit("playing");
+  audio.currentTime = 6;
+  tick(6000);
+  feeds[0].controller.close();
+  await settle();
+  audio.currentTime = 12;
+  tick(6000);
+  assert.equal(feeds.length, 2);
+  assert.ok(!feeds[1].opts.signal.aborted);
+  feeds[1].respond();
+  feeds[1].controller.enqueue(new Uint8Array(16000));
+  await settle();
+  assert.equal(queue.end, 17);
+  assert.equal(queue.timestampOffset, 16);
 });
 
 test("a partial AAC prefill is played even when the network stops sending", async () => {

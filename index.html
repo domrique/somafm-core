@@ -653,6 +653,8 @@
     const CONNECT_MS = 8000;
     const RADIO_RESERVE_SECONDS = 8;
     const RADIO_REFILL_SECONDS = 5;
+    // Leave room for a full connection timeout plus the one-second watchdog tick.
+    const RADIO_EARLY_REFILL_SECONDS = CONNECT_MS / 1000 + 3;
     let reconnectTimer = null;
     let reconnectAttempts = 0;
     let lastReconnectMessageAt = 0;
@@ -1738,6 +1740,7 @@
 
       stop(){
         this.closed = true;
+        this.cancelConnect();
         this.controller?.abort();
         this.reader = null;
         this.pending = [];
@@ -1751,29 +1754,60 @@
         openStream();
       }
 
+      cancelConnect(){
+        this.opening?.abort();
+        this.opening = null;
+        this.connectAt = null;
+      }
+
+      connectFailed(){
+        this.cancelConnect();
+        if(!this.primed) return this.fallback();
+        this.failures++;
+        this.retryAt = performance.now() + 750;
+        logAudioDebug("refill-failed");
+      }
+
       async connect(){
-        if(this.closed) return;
-        this.controller?.abort();
-        this.reader = null;
-        this.reading = false;
-        const controller = this.controller = new AbortController();
+        if(this.closed || this.opening) return;
+        // Keep the old reader alive until either request delivers audio bytes.
+        // Response headers alone are not sufficient to replace a live stream.
+        const controller = this.opening = new AbortController();
         this.connectAt = performance.now();
-        this.received = 0;
         if(this.queue){
           logAudioDebug("refill");
           icyMetadataController?.abort();
         }
+        let reader, first, mime, rate;
         try{
           const response = await fetch(this.url, {
             mode:"cors", credentials:"omit", cache:"no-store", referrerPolicy:"no-referrer",
             signal:controller.signal
           });
           if(controller.signal.aborted) return;
-          if(!response.ok || !response.body || !response.url.startsWith("https://")) return this.disconnected();
+          if(!response.ok || !response.body || !response.url.startsWith("https://")) return this.connectFailed();
           const type = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
-          const mime = type === "audio/mpeg" || type === "audio/mp3" ? "audio/mpeg" :
+          mime = type === "audio/mpeg" || type === "audio/mp3" ? "audio/mpeg" :
             type === "audio/aac" || type === "audio/aacp" ? "audio/aac" : "";
-          if(!mime || !MediaSource.isTypeSupported(mime)) return this.fallback();
+          if(!mime || !MediaSource.isTypeSupported(mime) || (this.mime && this.mime !== mime)) return this.connectFailed();
+          rate = Number(response.headers.get("icy-br")) || (mime === "audio/mpeg" ? 128 : 64);
+          reader = response.body.getReader();
+          first = await reader.read();
+          if(controller.signal.aborted) return;
+          if(first.done || !first.value.length) return this.connectFailed();
+        }catch(e){
+          if(!controller.signal.aborted) this.connectFailed();
+          return;
+        }
+
+        this.controller?.abort();
+        this.controller = controller;
+        this.opening = null;
+        this.connectAt = null;
+        this.reader = reader;
+        this.reading = false;
+        this.received = 0;
+        try{
           if(!this.queue){
             this.mime = mime;
             this.queue = this.media.addSourceBuffer(mime);
@@ -1782,19 +1816,38 @@
             this.queue.addEventListener("error", () => this.fallback());
             // Hold the initial burst before the first append so play() can
             // still be called synchronously from the user's tap.
-            const rate = Number(response.headers.get("icy-br")) || (mime === "audio/mpeg" ? 128 : 64);
             this.target = Math.max(32, Math.min(320, rate)) * 125 * RADIO_RESERVE_SECONDS;
           } else {
-            if(this.mime !== mime) return this.fallback();
             // Discard the partial frame from the old socket, keeping queued audio.
             this.queue.abort();
             const ranges = this.queue.buffered;
             if(ranges.length) this.queue.timestampOffset = ranges.end(ranges.length - 1);
+            logAudioDebug("refill-ready");
           }
-          this.reader = response.body.getReader();
-          this.pump();
-        }catch(e){
-          if(!controller.signal.aborted) this.disconnected();
+          this.accept(first.value);
+        }catch(e){ this.fallback(); }
+      }
+
+      accept(data){
+        if(this.opening || this.retryAt != null){
+          this.cancelConnect();
+          this.retryAt = null;
+          logAudioDebug("original-resumed");
+        }
+        const now = performance.now();
+        playAttempt.dataAt = now;
+        this.received += data.length;
+        if(this.received >= this.target / 4) this.failures = 0;
+        if(this.primed){
+          // A partial prefill may have been submitted while read() was pending.
+          if(this.queue.updating) this.deferred = data;
+          else this.queue.appendBuffer(data);
+        } else {
+          if(!this.bytes) this.firstByteAt = now;
+          this.pending.push(data);
+          this.bytes += data.length;
+          if(this.bytes >= this.target || now - this.firstByteAt >= 6000) this.flush();
+          else this.pump();
         }
       }
 
@@ -1818,22 +1871,7 @@
           if(this.reader !== reader) return;
           this.reading = false;
           if(chunk.done) return this.disconnected();
-          const now = performance.now();
-          playAttempt.dataAt = now;
-          this.received += chunk.value.length;
-          if(this.received >= this.target / 4) this.failures = 0;
-          this.connectAt = null;
-          if(this.primed){
-            // A partial prefill may have been submitted while read() was pending.
-            if(this.queue.updating) this.deferred = chunk.value;
-            else this.queue.appendBuffer(chunk.value);
-          } else {
-            if(!this.bytes) this.firstByteAt = now;
-            this.pending.push(chunk.value);
-            this.bytes += chunk.value.length;
-            if(this.bytes >= this.target || now - this.firstByteAt >= 6000) this.flush();
-            else this.pump();
-          }
+          this.accept(chunk.value);
         }catch(e){
           if(this.reader !== reader) return;
           if(this.reading) this.disconnected();
@@ -1856,7 +1894,7 @@
       disconnected(){
         this.controller?.abort();
         this.reader = null;
-        this.connectAt = null;
+        if(this.opening) return;
         if(!this.primed){
           if(!this.bytes) return this.fallback();
           try{ this.flush(); }catch(e){ return this.fallback(); }
@@ -1876,8 +1914,9 @@
               this.retriedStart = true;
               this.openedAt = now;
               logAudioDebug("retry: connection timeout");
+              this.cancelConnect();
               this.connect();
-            } else this.disconnected();
+            } else this.connectFailed();
           }
           return;
         }
@@ -1885,7 +1924,7 @@
           const ahead = bufferedSeconds();
           if(this.failures >= 2){
             if(ahead < 0.2) this.fallback();
-          } else if(now >= this.retryAt && ahead < RADIO_REFILL_SECONDS && !this.queue.updating){
+          } else if(now >= this.retryAt && ahead < RADIO_EARLY_REFILL_SECONDS && !this.queue.updating){
             this.retryAt = null;
             this.connect();
           }
@@ -1899,9 +1938,12 @@
           return;
         }
         if(!this.reading) this.pump();
-        if(this.primed && bufferedSeconds() < RADIO_REFILL_SECONDS && silentFor >= 3000){
-          this.connect();
-        }
+        // Some stations normally deliver bursts five seconds apart. With a
+        // large reserve, tolerate that cadence before opening a second request.
+        const ahead = bufferedSeconds();
+        const urgent = ahead < RADIO_REFILL_SECONDS && silentFor >= 3000;
+        const early = ahead < RADIO_EARLY_REFILL_SECONDS && silentFor >= 5500;
+        if(this.primed && (urgent || early)) this.connect();
       }
     }
 
