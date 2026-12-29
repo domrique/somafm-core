@@ -23,7 +23,10 @@ function setup(overrides = {}) {
     load() {},
   });
   const document = new EventTarget();
-  document.getElementById = id => id === "audio-player" ? audio : new EventTarget();
+  document.documentElement = { classList: new Set() };
+  document.getElementById = id => id === "audio-player" ? audio : Object.assign(new EventTarget(), {
+    remove() { this.removed = true; },
+  });
   const links = new Set();
   document.head = { appendChild: link => links.add(link) };
   document.createElement = tag => ({ tag, remove() { links.delete(this); } });
@@ -217,11 +220,25 @@ test("unsupported content returns to strict direct playback and a late response 
   assert.equal(requests.length, 3);
 });
 
-test("COPY LOG on the ordinary page copies only recent diagnostics and leaves playback alone", async () => {
+test("the ordinary player has no log controls or audio history, even with buffering enabled", async () => {
+  for (const search of ["", "?buffer=1", "?diag=0"]) {
+    const { run, emit } = setup({ window: { location: { search } } });
+    assert.ok(run("copyLogButton.removed && logDialog.removed"));
+    await run("playStation(0)");
+    emit("playing");
+    run('recordAudioSample("tick")');
+    await run("copyAudioLog()");
+    assert.equal(run("audioHistory.length"), 0);
+  }
+});
+
+test("COPY LOG in diagnostic mode copies only recent diagnostics and leaves playback alone", async () => {
   let copied;
   const { run, emit, tick, requests } = setup({
+    window: { location: { search: "?diag=1" } },
     navigator: { clipboard: { writeText: async text => { copied = text; } } },
   });
+  assert.equal(run("copyLogButton.hidden"), false);
   await run("copyAudioLog()");
   assert.equal(copied, undefined);
   assert.equal(run("copyLogButton.textContent"), "PLAY FIRST");
@@ -300,7 +317,7 @@ test("keep playing buffered data, reconnect once when the playback clock stops",
 });
 
 test("repeated empty-buffer stalls rotate SomaFM servers, then lower the bitrate", async () => {
-  const { audio, requests, links, run, tick, emit } = setup();
+  const { audio, requests, links, run, tick, emit } = setup({ window: { location: { search: "?diag=1" } } });
   await run("stations = loadStations(); playStation(findStationIndexById('doomed'))");
   assert.match(requests[0].url, /ice2\.somafm\.com\/doomed-128-aac/);
   for (const [i, position, gap, backup] of [

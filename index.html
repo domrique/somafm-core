@@ -25,7 +25,7 @@
       --vis-color: #4ec9b0;
       --track-bg: #d7005f;
       --track-fg: #ffffff;
-      --telemetry-h: 38px;
+      --telemetry-h: 22px;
       --status-h: calc(90px + var(--telemetry-h));
       --term-max-width: 800px;
     }
@@ -198,6 +198,7 @@
     #info-track { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-weight:bold; font-size:14px; }
     #info-meta { text-align:right; font-size:12px; min-width:64px; display:flex; align-items:center; justify-content:flex-end; }
 
+    :root.audio-diagnostics { --telemetry-h:38px; }
     #status-telemetry-row {
       height:var(--telemetry-h); display:flex; align-items:center; gap:8px;
       padding:0 8px 0 12px; background:rgba(0,0,0,0.24);
@@ -206,6 +207,7 @@
       color:rgba(255,255,255,0.86);
     }
     #status-telemetry { flex:1; min-width:0; line-height:1.35; text-wrap:balance; }
+    :root:not(.audio-diagnostics) #status-telemetry { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
     #copy-audio-log {
       flex:none; align-self:stretch; margin:3px 0; min-width:84px;
       border:1px solid #a7d7f6; border-radius:3px; background:#003c65; color:white;
@@ -295,7 +297,7 @@
     .copied-anim { animation:fadeOut 1.5s forwards; color:#87d75f !important; }
 
     @media (max-width:600px){
-      :root{ --telemetry-h:46px; }
+      :root.audio-diagnostics{ --telemetry-h:46px; }
       body{ font-size:15px; }
       .s-btn{ padding:10px 5px; font-size:12px; }
     }
@@ -343,7 +345,7 @@
 
     <div id="status-telemetry-row">
       <span id="status-telemetry">NO STREAM | OFFLINE | UP --:-- | VOL 80</span>
-      <button type="button" id="copy-audio-log" aria-live="polite" title="Copy recent playback diagnostics">COPY LOG</button>
+      <button hidden type="button" id="copy-audio-log" aria-live="polite" title="Copy recent playback diagnostics">COPY LOG</button>
     </div>
 
     <div id="status-controls-row">
@@ -1028,8 +1030,7 @@
     }
 
     function recordAudioSample(eventName){
-      // Keep a short in-memory history even when the browser drops the diagnostic query string.
-      if(!hasActivePlayback()) return;
+      if(!audioDiagnostics || !hasActivePlayback()) return;
       const level = visDataArray ? Math.max(...visDataArray) : 0;
       const now = performance.now();
       const id = /^[a-z0-9_-]+$/i.test(currentStation.id) ? currentStation.id : "station";
@@ -1245,6 +1246,7 @@
     }
 
     async function copyAudioLog(){
+      if(!audioDiagnostics) return;
       recordAudioSample("tap");
       if(!audioHistory.length) return showCopyResult("PLAY FIRST");
       const header = "sec event state media buffer ready net context clock level sinceProgress station@feed/format";
@@ -1256,8 +1258,15 @@
       field.focus();
       field.select();
     }
-    copyLogButton.addEventListener("click", copyAudioLog);
-    if(audioDiagnostics) telemetryText.addEventListener("click", copyAudioLog);
+    if(audioDiagnostics){
+      document.documentElement.classList.add("audio-diagnostics");
+      copyLogButton.hidden = false;
+      copyLogButton.addEventListener("click", copyAudioLog);
+      telemetryText.addEventListener("click", copyAudioLog);
+    } else {
+      copyLogButton.remove();
+      logDialog.remove();
+    }
     window.copyTrack = function(el){
       const txt = el.dataset.track;
       if(txt) copyToClip(txt);
